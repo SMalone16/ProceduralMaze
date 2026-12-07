@@ -4,303 +4,382 @@ import java.io.File;
 import java.util.*;
 import org.bukkit.*;
 import org.bukkit.attribute.Attribute;
-import org.bukkit.block.Block;
-import org.bukkit.block.data.type.Leaves;
-import org.bukkit.command.*;
+import org.bukkit.block.*;
+import org.bukkit.boss.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.block.*;
 import org.bukkit.event.entity.*;
+import org.bukkit.event.inventory.*;
 import org.bukkit.event.player.*;
 import org.bukkit.event.world.*;
-import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.*;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
-import org.bukkit.scheduler.BukkitTask;
 
 public final class ProceduralMaze extends JavaPlugin implements Listener {
-    private static final String WORLD="procedural_maze";
-    private static final int Y=70;
+    private static final String WORLD="procedural_maze_v2", TAG="procedural_maze_beast_v2";
+    private static final int Y=MazeGenerator.Y;
     private final PhaseClock clock=new PhaseClock();
+    private final Random random=new Random();
+    private final Set<UUID> transfer=new HashSet<>();
+    private final Map<UUID,BossBar> bars=new HashMap<>();
+    private final List<Wolf> beasts=new ArrayList<>();
     private final Set<UUID> survivors=new HashSet<>();
-    private final Map<UUID,Integer> points=new HashMap<>();
-    private final Map<UUID,Long> foodCooldown=new HashMap<>();
-    private World arena;
+    private final Set<MazeLayout.Pos> villageChests=Set.of(new MazeLayout.Pos(129,129),new MazeLayout.Pos(132,130),
+        new MazeLayout.Pos(164,130),new MazeLayout.Pos(168,130),new MazeLayout.Pos(164,165),
+        new MazeLayout.Pos(168,165),new MazeLayout.Pos(143,143),new MazeLayout.Pos(156,155));
+    private World arena,main;
     private MazeLayout layout;
-    private boolean ready, building;
-    private Wolf hunter;
-    private BukkitTask buildTask;
-    private int seconds;
+    private NamespacedKey chunkKey,itemKey,modeKey;
+    private boolean ready,unlocked;
+    private int nightBudget,spawned,seconds;
+    private long seed;
 
     @Override public void onEnable(){
         saveDefaultConfig();
-        getServer().getPluginManager().registerEvents(this,this);
-        if(getConfig().getBoolean("owned")){
-            if(!new File(getServer().getWorldContainer(),WORLD).isDirectory()){
-                getLogger().severe("Maze world missing; restore it with its config or remove the plugin. Refusing automatic replacement.");
-            }else prepare();
+        main=Bukkit.getWorlds().stream().filter(w->w.getEnvironment()==World.Environment.NORMAL&&!w.getName().startsWith("procedural_maze")).findFirst().orElseThrow();
+        chunkKey=new NamespacedKey(this,"maze_v2_initialized");
+        itemKey=new NamespacedKey(this,"valley_key");
+        modeKey=new NamespacedKey(this,"previous_mode");
+        File dir=new File(getServer().getWorldContainer(),WORLD);
+        boolean owned=getConfig().getBoolean("v2.owned");
+        if(!owned&&(dir.exists()||Bukkit.getWorld(WORLD)!=null)){
+            getLogger().severe("Refusing to modify an existing unowned maze world.");getServer().getPluginManager().disablePlugin(this);return;
         }
-        getServer().getScheduler().runTaskTimer(this,this::second,20L,20L);
-    }
-    @Override public void onDisable(){
-        if(buildTask!=null)buildTask.cancel();
-        removeHunter();
-        if(arena!=null)for(Player p:new ArrayList<>(arena.getPlayers()))p.teleport(mainSpawn());
-    }
-    private boolean in(World w){return w!=null&&w.getName().equals(WORLD)&&getConfig().getBoolean("owned");}
-    private boolean in(Entity e){return in(e.getWorld());}
-    private boolean camp(Location l){return MazeLayout.camp(l.getBlockX(),l.getBlockZ());}
-    private boolean playing(Player p){return p.getGameMode()==GameMode.SURVIVAL||p.getGameMode()==GameMode.ADVENTURE;}
-    private Location safe(){return new Location(arena,24.5,Y+1,24.5);}
-    private Location mainSpawn(){
-        return getServer().getWorlds().stream().filter(w->!w.getName().equals(WORLD)&&w.getEnvironment()==World.Environment.NORMAL)
-                .findFirst().orElseThrow().getSpawnLocation();
-    }
-    private void prepare(){
-        if(ready||building||arena!=null)return;
-        File folder=new File(getServer().getWorldContainer(),WORLD);
-        boolean owned=getConfig().getBoolean("owned");
-        if(!owned&&(folder.exists()||Bukkit.getWorld(WORLD)!=null)){
-            getLogger().severe("World name already in use; refusing to modify it.");return;
+        if(owned&&!dir.isDirectory()){
+            getLogger().severe("Maze world missing; restore world/config together.");getServer().getPluginManager().disablePlugin(this);return;
         }
-        if(owned&&!folder.isDirectory())return;
-        if(!owned){
-            getConfig().set("seed",new Random().nextLong());
-            getConfig().set("owned",true);saveConfig();
-        }
-        arena=Bukkit.createWorld(new WorldCreator(WORLD).type(WorldType.FLAT).generateStructures(false));
-        if(arena==null){getLogger().severe("Maze world creation failed.");return;}
-        layout=new MazeLayout(getConfig().getLong("seed"));
+        if(!owned){getConfig().set("v2.seed",random.nextLong());getConfig().set("v2.owned",true);saveConfig();}
+        seed=getConfig().getLong("v2.seed");layout=new MazeLayout(seed);unlocked=getConfig().getBoolean("v2.unlocked");
+        arena=Bukkit.createWorld(new WorldCreator(WORLD).generator(new MazeGenerator(layout)).generateStructures(false));
+        if(arena==null){getLogger().severe("Maze world creation failed.");getServer().getPluginManager().disablePlugin(this);return;}
         arena.setGameRule(GameRule.DO_DAYLIGHT_CYCLE,false);
         arena.setGameRule(GameRule.DO_MOB_SPAWNING,false);
         arena.setGameRule(GameRule.DO_WEATHER_CYCLE,false);
         arena.setGameRule(GameRule.DO_FIRE_TICK,false);
         arena.setGameRule(GameRule.MOB_GRIEFING,false);
         arena.setGameRule(GameRule.KEEP_INVENTORY,true);
-        arena.setStorm(false);arena.setThundering(false);arena.setPVP(false);arena.setDifficulty(Difficulty.NORMAL);
-        arena.setTime(1000);arena.setSpawnLocation(24,Y+1,24);
-        for(Wolf wolf:arena.getEntitiesByClass(Wolf.class))
-            if(wolf.getScoreboardTags().contains("procedural_maze_hunter"))wolf.remove();
-        if(getConfig().getBoolean("built")){
-            ready=true;gates(false);
-        }else build();
+        arena.setGameRule(GameRule.DO_IMMEDIATE_RESPAWN,true);
+        arena.setPVP(false);arena.setDifficulty(Difficulty.NORMAL);arena.setStorm(false);arena.setThundering(false);
+        arena.setTime(0);arena.setSpawnLocation(147,Y+1,-7);
+        getServer().getPluginManager().registerEvents(this,this);
+        for(Chunk c:arena.getLoadedChunks())init(c);
+        ready=true;
+        for(Player p:Bukkit.getOnlinePlayers())enter(p);
+        Bukkit.getScheduler().runTaskTimer(this,this::second,20L,20L);
+        getLogger().info("Procedural Maze v2 ready; original worlds are unchanged.");
     }
-    private void build(){
-        building=true;
-        // At most 50 columns (250 block writes) per tick; no async Bukkit access.
-        buildTask=getServer().getScheduler().runTaskTimer(this,new Runnable(){
-            int cursor;
-            @Override public void run(){
-                for(int n=0;n<50&&cursor<MazeLayout.SIZE*MazeLayout.SIZE;n++,cursor++){
-                    int x=cursor/MazeLayout.SIZE,z=cursor%MazeLayout.SIZE;
-                    boolean open=layout.open(x,z);
-                    Material floor=MazeLayout.camp(x,z)&&(x%4==0&&z%4==0)?Material.GLOWSTONE:Material.STONE_BRICKS;
-                    set(x,Y,z,floor);
-                    for(int y=Y+1;y<=Y+3;y++){
-                        Material m=open?Material.AIR:y==Y+3&&((x+z)%3==0)?Material.OAK_LEAVES:Material.MOSSY_COBBLESTONE;
-                        set(x,y,z,m);
-                    }
-                    set(x,Y+4,z,Material.GLASS);
-                }
-                if(cursor>=MazeLayout.SIZE*MazeLayout.SIZE){
-                    set(24,Y+1,26,Material.HAY_BLOCK);
-                    arena.save();getConfig().set("built",true);saveConfig();
-                    building=false;ready=true;buildTask.cancel();buildTask=null;
-                    getLogger().info("The Valley is ready.");
-                }
-            }
-        },1L,1L);
-    }
-    private void set(int x,int y,int z,Material m){
-        Block b=arena.getBlockAt(x,y,z);
-        if(m==Material.OAK_LEAVES){
-            Leaves data=(Leaves)m.createBlockData();data.setPersistent(true);b.setBlockData(data,false);
-        }else b.setType(m,false);
-    }
-    private void gates(boolean closed){
-        // Move players standing in the threshold to camp before placing walls.
-        if(closed)for(Player p:arena.getPlayers()){
-            Location l=p.getLocation();
-            for(int x=l.getBlockX()-1;x<=l.getBlockX()+1;x++)
-                for(int z=l.getBlockZ()-1;z<=l.getBlockZ()+1;z++)
-                    if(MazeLayout.gate(x,z)&&Math.abs(l.getX()-(x+0.5))<0.9&&Math.abs(l.getZ()-(z+0.5))<0.9){
-                        // Move via respawn-safe teleport; permit only this internal case.
-                        internalTeleport.add(p.getUniqueId());
-                        try{p.teleport(safe());}finally{internalTeleport.remove(p.getUniqueId());}
-                    }
+    @Override public void onDisable(){
+        ready=false;removeBeasts();
+        for(BossBar b:bars.values())b.removeAll();bars.clear();
+        if(arena!=null&&main!=null)for(Player p:new ArrayList<>(arena.getPlayers())){
+            stripKey(p);restoreMode(p);moveTo(p,main.getSpawnLocation());
         }
-        for(int x=18;x<=30;x++)for(int z=18;z<=30;z++)if(MazeLayout.gate(x,z))
-            for(int y=Y+1;y<=Y+3;y++)set(x,y,z,closed?Material.MOSSY_COBBLESTONE:Material.AIR);
-        for(Player p:arena.getPlayers())p.playSound(p.getLocation(),Sound.BLOCK_PISTON_EXTEND,0.7f,closed?0.7f:1.4f);
     }
-    private final Set<UUID> internalTeleport=new HashSet<>();
-    private void announce(String message){
-        for(Player p:arena.getPlayers())p.sendMessage(ChatColor.GOLD+"[Valley] "+ChatColor.WHITE+message);
+    private boolean in(World w){return arena!=null&&arena.equals(w);}
+    private boolean in(Entity e){return in(e.getWorld());}
+    private boolean camp(Location l){return MazeLayout.camp(l.getBlockX(),l.getBlockZ());}
+    private boolean closed(){return clock.night()||!unlocked;}
+    private Location start(){return new Location(arena,147.5,Y+1,-7.5,0,0);}
+    private void moveTo(Player p,Location to){
+        transfer.add(p.getUniqueId());try{p.teleport(to);}finally{transfer.remove(p.getUniqueId());}
     }
-    private List<Player> exposed(){
-        return arena.getPlayers().stream().filter(p->playing(p)&&!p.isDead()&&!camp(p.getLocation())).toList();
+    private void adventure(Player p){
+        if(!p.getPersistentDataContainer().has(modeKey,PersistentDataType.STRING))
+            p.getPersistentDataContainer().set(modeKey,PersistentDataType.STRING,p.getGameMode().name());
+        transfer.add(p.getUniqueId());try{p.setGameMode(GameMode.ADVENTURE);p.setFlying(false);p.setAllowFlight(false);}finally{transfer.remove(p.getUniqueId());}
     }
+    private void restoreMode(Player p){
+        String old=p.getPersistentDataContainer().get(modeKey,PersistentDataType.STRING);
+        if(old==null)return;
+        transfer.add(p.getUniqueId());try{p.setGameMode(GameMode.valueOf(old));}finally{transfer.remove(p.getUniqueId());}
+        p.getPersistentDataContainer().remove(modeKey);
+    }
+    private void enter(Player p){
+        if(!ready||!p.isOnline()||p.isDead())return;
+        adventure(p);
+        if(!in(p)||!legal(p.getLocation())||camp(p.getLocation())&& !unlocked)moveTo(p,start());
+        p.sendTitle(ChatColor.GOLD+"THE VALLEY",ChatColor.GRAY+"Find the key. Reach the village before night.",10,65,15);
+    }
+    private boolean legal(Location l){
+        int x=l.getBlockX(),z=l.getBlockZ();
+        if(!layout.passable(x,z,closed())||l.getY()<Y+0.99)return false;
+        if(camp(l))return l.getY()<=Y+6;
+        if(MazeLayout.apron(x,z))return l.getY()<=Y+3;
+        return l.getY()<=Y+layout.height(x,z)-0.75;
+    }
+    private void announce(String message){for(Player p:arena.getPlayers())p.sendMessage(ChatColor.GOLD+"[Valley] "+ChatColor.WHITE+message);}
+    private void title(String title,String subtitle){for(Player p:arena.getPlayers())p.sendTitle(title,subtitle,5,55,10);}
+    private void set(int x,int y,int z,Material m){arena.getBlockAt(x,y,z).setType(m,false);}
+    private void init(Chunk c){
+        if(!in(c.getWorld()))return;
+        boolean first=!c.getPersistentDataContainer().has(chunkKey,PersistentDataType.BYTE);
+        int x0=c.getX()*16,z0=c.getZ()*16;
+        for(int x=x0;x<x0+16;x++)for(int z=z0;z<z0+16;z++){
+            if(MazeLayout.gate(x,z))for(int y=Y+1;y<=Y+4;y++)set(x,y,z,closed()?Material.MOSSY_STONE_BRICKS:Material.AIR);
+            if(!first)continue;
+            MazeLayout.Pos pos=new MazeLayout.Pos(x,z);
+            if(layout.chest(x,z)||villageChests.contains(pos))placeChest(pos);
+            else if(layout.torch(x,z)||MazeLayout.camp(x,z)&&((x==144||x==154)&&z%8==0||(z==144||z==154)&&x%8==0)
+                    ||MazeLayout.apron(x,z)&&(x==136||x==158)&&z==-6){
+                if(arena.getBlockAt(x,Y+1,z).getType()==Material.AIR)set(x,Y+1,z,Material.TORCH);
+            }
+        }
+        if(first)c.getPersistentDataContainer().set(chunkKey,PersistentDataType.BYTE,(byte)1);
+        for(Entity e:c.getEntities())if(e instanceof Wolf w&&w.getScoreboardTags().contains(TAG)&&!beasts.contains(w))w.remove();
+    }
+    @EventHandler public void chunk(ChunkLoadEvent e){if(in(e.getWorld()))init(e.getChunk());}
+    private ItemStack keyItem(){
+        ItemStack key=new ItemStack(Material.TRIPWIRE_HOOK);ItemMeta meta=key.getItemMeta();
+        meta.setDisplayName(ChatColor.GOLD+"Valley Key");
+        meta.setLore(List.of(ChatColor.GRAY+"Use at a sealed village gate before dusk."));
+        meta.getPersistentDataContainer().set(itemKey,PersistentDataType.BYTE,(byte)1);
+        key.setItemMeta(meta);return key;
+    }
+    private boolean isKey(ItemStack item){return item!=null&&item.hasItemMeta()&&item.getItemMeta().getPersistentDataContainer().has(itemKey,PersistentDataType.BYTE);}
+    private void placeChest(MazeLayout.Pos pos){
+        set(pos.x(),Y+1,pos.z(),Material.CHEST);
+        if(arena.getBlockAt(pos.x(),Y+1,pos.z()).getState() instanceof Chest chest){
+            if(pos.equals(layout.key())){
+                chest.setCustomName(ChatColor.GOLD+"The Valley Key");chest.update();
+                if(!unlocked)chest.getBlockInventory().setItem(13,keyItem());
+            }else{
+                chest.setCustomName(MazeLayout.camp(pos.x(),pos.z())?"Village supplies":"Lost supplies");chest.update();
+                fill(chest,pos);
+            }
+        }
+    }
+    private void fill(Chest chest,MazeLayout.Pos pos){
+        Inventory inv=chest.getBlockInventory();
+        boolean village=MazeLayout.camp(pos.x(),pos.z());
+        Material[] foods={Material.BREAD,Material.COOKED_BEEF,Material.COOKED_CHICKEN,Material.APPLE,Material.CARROT,Material.BAKED_POTATO};
+        Material[] gear={Material.WOODEN_SWORD,Material.STONE_SWORD,Material.IRON_SWORD,Material.STONE_AXE,
+            Material.IRON_AXE,Material.BOW,Material.SHIELD,Material.LEATHER_CHESTPLATE,Material.IRON_HELMET,
+            Material.STONE_PICKAXE,Material.IRON_PICKAXE};
+        inv.setItem(2,new ItemStack(foods[random.nextInt(foods.length)],village?8:2+random.nextInt(4)));
+        inv.setItem(11,new ItemStack(foods[random.nextInt(foods.length)],village?6:1+random.nextInt(3)));
+        if(village||random.nextDouble()<0.8){
+            Material g=gear[random.nextInt(gear.length)];inv.setItem(15,new ItemStack(g));
+            if(g==Material.BOW)inv.setItem(16,new ItemStack(Material.ARROW,12));
+        }
+        if(village||pos.equals(new MazeLayout.Pos(146,1))||random.nextDouble()<0.38)inv.setItem(22,new ItemStack(Material.CLOCK));
+        if(village){inv.setItem(6,new ItemStack(Material.IRON_SWORD));inv.setItem(7,new ItemStack(Material.ARROW,16));inv.setItem(8,new ItemStack(Material.GOLDEN_APPLE));}
+    }
+    private void refillLoaded(){
+        for(Chunk c:arena.getLoadedChunks()){
+            int x0=c.getX()*16,z0=c.getZ()*16;
+            for(int x=x0;x<x0+16;x++)for(int z=z0;z<z0+16;z++){
+                MazeLayout.Pos pos=new MazeLayout.Pos(x,z);
+                if(pos.equals(layout.key())||(!layout.chest(x,z)&&!villageChests.contains(pos)))continue;
+                if(arena.getBlockAt(x,Y+1,z).getState() instanceof Chest chest&&chest.getBlockInventory().isEmpty())fill(chest,pos);
+            }
+        }
+    }
+    private void stripKey(Player p){
+        for(int i=0;i<p.getInventory().getSize();i++)if(isKey(p.getInventory().getItem(i)))p.getInventory().setItem(i,null);
+        if(isKey(p.getItemOnCursor()))p.setItemOnCursor(null);
+    }
+    private boolean holdsKey(Player p){
+        if(isKey(p.getItemOnCursor()))return true;
+        for(ItemStack i:p.getInventory().getContents())if(isKey(i))return true;
+        return false;
+    }
+    private void recoverKey(){
+        if(unlocked||arena.getPlayers().stream().anyMatch(this::holdsKey))return;
+        MazeLayout.Pos k=layout.key();
+        if(arena.isChunkLoaded(k.x()>>4,k.z()>>4)&&arena.getBlockAt(k.x(),Y+1,k.z()).getState() instanceof Chest chest
+            &&chest.getBlockInventory().isEmpty())chest.getBlockInventory().setItem(13,keyItem());
+    }
+    private void updateGates(){
+        for(Player p:arena.getPlayers()){
+            Location l=p.getLocation();if(closed()&&MazeLayout.gate(l.getBlockX(),l.getBlockZ())){
+                // A player standing in a closing threshold is moved to the side they are nearest.
+                int x=l.getBlockX(),z=l.getBlockZ();
+                int nx=x,nz=z;
+                if(x==119||x==120)nx=x==120?121:118;
+                if(x==179||x==180)nx=x==179?178:181;
+                if(z==119||z==120)nz=z==120?121:118;
+                if(z==179||z==180)nz=z==179?178:181;
+                moveTo(p,new Location(arena,nx+0.5,Y+1,nz+0.5));
+            }
+        }
+        for(int x=119;x<=180;x++)for(int z=119;z<=180;z++)
+            if(MazeLayout.gate(x,z)&&arena.isChunkLoaded(x>>4,z>>4))
+                for(int y=Y+1;y<=Y+4;y++)set(x,y,z,closed()?Material.MOSSY_STONE_BRICKS:Material.AIR);
+        for(Player p:arena.getPlayers())p.playSound(p.getLocation(),Sound.BLOCK_PISTON_EXTEND,0.8f,closed()?0.65f:1.2f);
+    }
+    private List<Player> exposed(){return arena.getPlayers().stream().filter(p->!p.isDead()&&!camp(p.getLocation())).toList();}
     private void second(){
         if(!ready)return;
-        List<Player> players=arena.getPlayers();
-        PhaseClock.Event event=clock.second(!players.isEmpty());
-        if(event==PhaseClock.Event.WARNING)announce("30 seconds until the gates close! Return to camp.");
+        List<Player> players=arena.getPlayers();if(players.isEmpty()){removeBeasts();return;}
+        PhaseClock.Event event=clock.second(true);seconds++;
+        if(event==PhaseClock.Event.WARNING){
+            title(ChatColor.DARK_RED+""+ChatColor.BOLD+"30 SECONDS",ChatColor.GOLD+"Get to the Valley before the gates close!");
+            for(Player p:players)p.playSound(p.getLocation(),Sound.ENTITY_ENDER_DRAGON_GROWL,0.55f,0.65f);
+            announce("30 seconds until night. Find shelter!");
+        }
+        if(!clock.night()&&clock.remaining()<=10&&clock.remaining()>0)
+            for(Player p:players)if(!camp(p.getLocation()))p.sendTitle(ChatColor.RED+""+ChatColor.BOLD+clock.remaining(),ChatColor.GRAY+"The Beast is coming...",0,20,0);
         if(event==PhaseClock.Event.DUSK){
-            gates(true);survivors.clear();
-            for(Player p:exposed())survivors.add(p.getUniqueId());
-            announce("Night has fallen. Survive until dawn!");
+            updateGates();survivors.clear();for(Player p:exposed())survivors.add(p.getUniqueId());
+            nightBudget=Math.min(12,Math.max(4,(exposed().size()+1)/2+2));spawned=0;
+            title(ChatColor.DARK_RED+""+ChatColor.BOLD+"NIGHTFALL",ChatColor.GRAY+"The beasts are hunting.");
+            announce("Night has fallen. Fight or survive until dawn.");
         }
         if(event==PhaseClock.Event.DAWN){
-            removeHunter();gates(false);
-            for(Player p:exposed())if(survivors.contains(p.getUniqueId())){
-                int score=points.merge(p.getUniqueId(),1,Integer::sum);
-                p.sendMessage(ChatColor.GREEN+"You survived the night! Session points: "+score);
-            }
-            survivors.clear();announce("Dawn! The gates are open.");
+            removeBeasts();updateGates();refillLoaded();
+            title(ChatColor.GOLD+"DAWN",ChatColor.GREEN+"You made it to sunrise.");
+            for(Player p:exposed())if(survivors.contains(p.getUniqueId()))p.sendMessage(ChatColor.GREEN+"You survived the night!");
+            survivors.clear();
         }
-        if(players.isEmpty()){removeHunter();return;}
-        arena.setTime(clock.night()?13000L+(PhaseClock.NIGHT-clock.remaining())*40L:
-                1000L+(PhaseClock.DAY-clock.remaining())*38L);
-        if(clock.night()) {
-            if(++seconds%2==0||event==PhaseClock.Event.DUSK)hunt();
-        }else removeHunter();
+        arena.setTime(clock.night()?13000L+(PhaseClock.NIGHT-clock.remaining())*40L:(PhaseClock.DAY-clock.remaining())*42L);
+        if(clock.night()&&seconds%2==0)hunt();
+        if(seconds%5==0)recoverKey();
+        for(Player p:players)if(camp(p.getLocation())&&seconds%5==0){
+            p.setFoodLevel(Math.min(20,p.getFoodLevel()+1));p.setHealth(Math.min(p.getAttribute(Attribute.MAX_HEALTH).getValue(),p.getHealth()+1));
+        }
+        updateBars(players);
     }
-    private void removeHunter(){if(hunter!=null){hunter.remove();hunter=null;}}
+    private void removeBeasts(){for(Wolf w:beasts)w.remove();beasts.clear();}
+    private boolean beast(Entity e){return e instanceof Wolf&&e.getScoreboardTags().contains(TAG);}
     private void hunt(){
-        List<Player> candidates=exposed();
-        if(candidates.isEmpty()){removeHunter();return;}
-        if(hunter==null||!hunter.isValid()||camp(hunter.getLocation())||!layout.passable(hunter.getLocation().getBlockX(),hunter.getLocation().getBlockZ(),true)){
-            removeHunter();
-            Player target=candidates.getFirst();
-            Location spawn=null;
-            double best=Double.MAX_VALUE;
-            for(int x=1;x<48;x+=3)for(int z=1;z<48;z+=3){
-                if(!layout.passable(x,z,true)||MazeLayout.camp(x,z))continue;
-                Location l=new Location(arena,x+0.5,Y+1,z+0.5);
-                double nearest=candidates.stream().mapToDouble(p->p.getLocation().distanceSquared(l)).min().orElse(0);
-                if(nearest<64)continue;
-                double d=Math.abs(l.distanceSquared(target.getLocation())-144);
-                if(d<best){best=d;spawn=l;}
+        beasts.removeIf(w->{if(!w.isValid()||camp(w.getLocation())){w.remove();return true;}return false;});
+        List<Player> targets=exposed();
+        if(targets.isEmpty()){removeBeasts();return;}
+        if(spawned<nightBudget){
+            Player target=targets.get(spawned%targets.size());
+            Location spawn=findSpawn(target,targets);
+            if(spawn!=null){
+                Wolf w=arena.spawn(spawn,Wolf.class,entity->{
+                    entity.addScoreboardTag(TAG);entity.setCustomName(ChatColor.DARK_RED+"The Beast");
+                    entity.setCustomNameVisible(true);entity.setPersistent(false);entity.setRemoveWhenFarAway(false);
+                    entity.getAttribute(Attribute.MAX_HEALTH).setBaseValue(24);entity.setHealth(24);
+                    entity.getAttribute(Attribute.MOVEMENT_SPEED).setBaseValue(0.31);entity.setAngry(true);
+                });
+                beasts.add(w);spawned++;
             }
-            if(spawn==null)return;
-            hunter=arena.spawn(spawn,Wolf.class,w->{
-                w.setCustomName("The Beast");w.setCustomNameVisible(true);
-                w.setInvulnerable(true);w.setPersistent(false);
-                w.setRemoveWhenFarAway(false);w.addScoreboardTag("procedural_maze_hunter");
-                if(w.getAttribute(Attribute.MOVEMENT_SPEED)!=null)
-                    w.getAttribute(Attribute.MOVEMENT_SPEED).setBaseValue(0.32);
-                w.setAngry(true);
-            });
         }
-        Location origin=hunter.getLocation();
-        Player target=candidates.stream().min(Comparator.comparingDouble(p->p.getLocation().distanceSquared(origin))).orElseThrow();
-        if(hunter.getTarget()!=target)hunter.setTarget(target);
+        for(Wolf w:beasts){
+            Location here=w.getLocation();
+            Player target=targets.stream().min(Comparator.comparingDouble(p->p.getLocation().distanceSquared(here))).orElseThrow();
+            if(here.distanceSquared(target.getLocation())<64*64&&w.getTarget()!=target)w.setTarget(target);
+            else if(here.distanceSquared(target.getLocation())>=64*64)w.setTarget(null);
+        }
     }
-
-    @Override public boolean onCommand(CommandSender sender,Command command,String label,String[] args){
-        if(!(sender instanceof Player p)){sender.sendMessage("Player command.");return true;}
-        if(args.length!=1)return false;
-        switch(args[0].toLowerCase(Locale.ROOT)){
-            case "join" -> {
-                if(in(p)){p.sendMessage("You are already in the Valley. /maze status");return true;}
-                if(!playing(p)){p.sendMessage("Use Survival or Adventure mode first.");return true;}
-                if(!ready){prepare();p.sendMessage(building?"Preparing the maze. Try /maze join again shortly.":"Maze unavailable; ask the teacher.");return true;}
-                if(p.teleport(safe()))p.sendMessage(ChatColor.GREEN+"Welcome to the Valley! Right-click the hay bale for food. /maze status");
-            }
-            case "leave" -> {if(in(p)){survivors.remove(p.getUniqueId());p.teleport(mainSpawn());}else p.sendMessage("You are not in the Valley.");}
-            case "status" -> p.sendMessage((ready?(clock.night()?"Night":"Day")+" — "+clock.remaining()/60+":"+String.format("%02d",clock.remaining()%60):"Maze not ready")+" | Session points: "+points.getOrDefault(p.getUniqueId(),0));
-            default -> {return false;}
+    private Location findSpawn(Player target,List<Player> targets){
+        Location t=target.getLocation();
+        for(int attempt=0;attempt<100;attempt++){
+            int x=t.getBlockX()+random.nextInt(49)-24,z=t.getBlockZ()+random.nextInt(49)-24;
+            if(camp(new Location(arena,x,Y+1,z))||!layout.passable(x,z,true)||layout.chest(x,z)||!arena.isChunkLoaded(x>>4,z>>4))continue;
+            if(!arena.getBlockAt(x,Y+1,z).isPassable()||!arena.getBlockAt(x,Y+2,z).isPassable())continue;
+            Location l=new Location(arena,x+0.5,Y+1,z+0.5);
+            if(targets.stream().anyMatch(p->p.getLocation().distanceSquared(l)<64))continue;
+            if(beasts.stream().anyMatch(w->w.getLocation().distanceSquared(l)<36))continue;
+            return l;
         }
-        return true;
+        return null;
+    }
+    private void updateBars(List<Player> players){
+        for(Player p:players){
+            Wolf nearest=beasts.stream().filter(Wolf::isValid).min(Comparator.comparingDouble(w->w.getLocation().distanceSquared(p.getLocation()))).orElse(null);
+            BossBar bar=bars.get(p.getUniqueId());
+            if(nearest==null){if(bar!=null)bar.setVisible(false);continue;}
+            if(bar==null){bar=Bukkit.createBossBar("The Beast",BarColor.RED,BarStyle.SEGMENTED_10);bar.addPlayer(p);bars.put(p.getUniqueId(),bar);}
+            bar.setTitle(ChatColor.DARK_RED+""+ChatColor.BOLD+"THE BEAST "+ChatColor.GRAY+"• "+Math.round(nearest.getLocation().distance(p.getLocation()))+"m");
+            bar.setProgress(Math.max(0,Math.min(1,nearest.getHealth()/nearest.getAttribute(Attribute.MAX_HEALTH).getValue())));bar.setVisible(true);
+        }
+    }
+    @EventHandler(priority=EventPriority.HIGHEST) public void join(PlayerJoinEvent e){Bukkit.getScheduler().runTask(this,()->enter(e.getPlayer()));}
+    @EventHandler public void quit(PlayerQuitEvent e){
+        Player p=e.getPlayer();if(in(p)){stripKey(p);restoreMode(p);}survivors.remove(p.getUniqueId());
+        BossBar b=bars.remove(p.getUniqueId());if(b!=null)b.removeAll();
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
     public void teleport(PlayerTeleportEvent e){
-        Location to=e.getTo();
-        if(to==null)return;
-        if(in(to.getWorld())){
-            if(internalTeleport.contains(e.getPlayer().getUniqueId()))return;
-            if(!ready||!playing(e.getPlayer())||in(e.getPlayer())||!camp(to)||to.getBlockY()!=Y+1||
-                !layout.open(to.getBlockX(),to.getBlockZ()))e.setCancelled(true);
-        }else if(in(e.getPlayer()))survivors.remove(e.getPlayer().getUniqueId());
+        if(!ready||transfer.contains(e.getPlayer().getUniqueId()))return;
+        if(in(e.getPlayer())||e.getTo()!=null&&in(e.getTo().getWorld()))e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
     public void move(PlayerMoveEvent e){
-        if(e instanceof PlayerTeleportEvent||!in(e.getPlayer())||e.getTo()==null)return;
-        Location t=e.getTo(),f=e.getFrom();
-        if(t.getBlockX()==f.getBlockX()&&t.getBlockZ()==f.getBlockZ()&&t.getBlockY()==f.getBlockY())return;
-        if(!ready||!layout.passable(t.getBlockX(),t.getBlockZ(),clock.night())||
-                t.getY()<Y+0.99||t.getY()>Y+3.0||
-                (clock.night()&&camp(f)!=camp(t)))e.setCancelled(true);
+        if(!ready||e instanceof PlayerTeleportEvent||!in(e.getPlayer())||e.getTo()==null)return;
+        Location f=e.getFrom(),t=e.getTo();
+        if(f.getBlockX()==t.getBlockX()&&f.getBlockY()==t.getBlockY()&&f.getBlockZ()==t.getBlockZ())return;
+        if(!legal(t)||closed()&&camp(f)!=camp(t)&&!MazeLayout.gate(f.getBlockX(),f.getBlockZ()))e.setCancelled(true);
     }
-    @EventHandler public void join(PlayerJoinEvent e){
-        Player p=e.getPlayer();
-        if(in(p)){
-            if(!ready||!playing(p)){p.teleport(mainSpawn());return;}
-            internalTeleport.add(p.getUniqueId());
-            try{p.teleport(safe());}finally{internalTeleport.remove(p.getUniqueId());}
-        }
+    @EventHandler(priority=EventPriority.HIGHEST) public void mode(PlayerGameModeChangeEvent e){
+        if(ready&&in(e.getPlayer())&&!transfer.contains(e.getPlayer().getUniqueId())&&e.getNewGameMode()!=GameMode.ADVENTURE)e.setCancelled(true);
     }
-    @EventHandler public void quit(PlayerQuitEvent e){survivors.remove(e.getPlayer().getUniqueId());}
-    @EventHandler public void worldChange(PlayerChangedWorldEvent e){
-        if(in(e.getFrom()))survivors.remove(e.getPlayer().getUniqueId());
-    }
-    @EventHandler public void mode(PlayerGameModeChangeEvent e){
-        if(in(e.getPlayer())&&e.getNewGameMode()!=GameMode.SURVIVAL&&e.getNewGameMode()!=GameMode.ADVENTURE)e.setCancelled(true);
-    }
-    @EventHandler public void death(PlayerDeathEvent e){
-        if(!in(e.getEntity()))return;
-        survivors.remove(e.getEntity().getUniqueId());
+    @EventHandler(priority=EventPriority.HIGHEST) public void death(PlayerDeathEvent e){
+        if(!in(e.getEntity()))return;survivors.remove(e.getEntity().getUniqueId());
         e.setKeepInventory(true);e.getDrops().clear();e.setKeepLevel(true);e.setDroppedExp(0);
     }
-    @EventHandler public void respawn(PlayerRespawnEvent e){
-        if(in(e.getPlayer()))e.setRespawnLocation(ready?safe():mainSpawn());
+    @EventHandler(priority=EventPriority.HIGHEST) public void respawn(PlayerRespawnEvent e){
+        if(ready){e.setRespawnLocation(start());Bukkit.getScheduler().runTask(this,()->adventure(e.getPlayer()));}
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
     public void damage(EntityDamageEvent e){
         if(!in(e.getEntity()))return;
-        if(e.getEntity()==hunter){e.setCancelled(true);return;}
-        if(!(e.getEntity() instanceof Player p))return;
-        if(camp(p.getLocation())){e.setCancelled(true);return;}
-        if(e instanceof EntityDamageByEntityEvent by&&by.getDamager()==hunter&&clock.night()){
-            e.setDamage(10);return;
+        if(e.getEntity() instanceof Player p){
+            if(camp(p.getLocation())){e.setCancelled(true);return;}
+            if(e instanceof EntityDamageByEntityEvent by){
+                if(beast(by.getDamager())&&clock.night()){e.setDamage(6);return;}e.setCancelled(true);
+            }
+        }else if(beast(e.getEntity())&&e instanceof EntityDamageByEntityEvent by){
+            Entity d=by.getDamager();
+            if(d instanceof Player||d instanceof Projectile pr&&pr.getShooter() instanceof Player)return;
+            e.setCancelled(true);
         }
-        if(e.getCause()!=EntityDamageEvent.DamageCause.STARVATION)e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
     public void target(EntityTargetLivingEntityEvent e){
-        if(e.getEntity()==hunter&&e.getTarget()!=null&&(!(e.getTarget() instanceof Player p)||
-                !clock.night()||camp(p.getLocation())||!playing(p)))e.setCancelled(true);
+        if(beast(e.getEntity())&&e.getTarget()!=null&&(!(e.getTarget() instanceof Player p)||camp(p.getLocation())||!clock.night()))e.setCancelled(true);
     }
-    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
-    public void consume(PlayerItemConsumeEvent e){if(in(e.getPlayer())&&!camp(e.getPlayer().getLocation()))e.setCancelled(true);}
+    @EventHandler public void beastDeath(EntityDeathEvent e){if(beast(e.getEntity())){e.getDrops().clear();e.setDroppedExp(0);beasts.remove(e.getEntity());}}
     @EventHandler(priority=EventPriority.HIGHEST)
     public void interact(PlayerInteractEvent e){
         Player p=e.getPlayer();if(!in(p))return;
-        // Cancel all block and item interactions except normal eating in camp.
-        if(e.getAction()==Action.RIGHT_CLICK_AIR&&camp(p.getLocation())&&e.getItem()!=null&&e.getItem().getType().isEdible())return;
-        e.setCancelled(true);
-        Block b=e.getClickedBlock();
-        if(ready&&e.getHand()==EquipmentSlot.HAND&&e.getAction()==Action.RIGHT_CLICK_BLOCK&&
-           camp(p.getLocation())&&b!=null&&b.getX()==24&&b.getY()==Y+1&&b.getZ()==26){
-            long now=System.currentTimeMillis(),until=foodCooldown.getOrDefault(p.getUniqueId(),0L);
-            if(now<until){p.sendMessage("Supply station cooldown: "+((until-now+999)/1000)+"s");return;}
-            p.setFoodLevel(20);p.setSaturation(5);foodCooldown.put(p.getUniqueId(),now+15000);
-            p.sendMessage(ChatColor.GREEN+"Supply job completed. Hunger restored.");
+        Block b=e.getClickedBlock();ItemStack item=e.getItem();
+        if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&MazeLayout.gate(b.getX(),b.getZ())&&isKey(item)){
+            e.setCancelled(true);if(e.getHand()!=EquipmentSlot.HAND)return;
+            if(clock.night()){p.sendMessage(ChatColor.RED+"The gates cannot open at night.");return;}
+            if(!unlocked){unlocked=true;getConfig().set("v2.unlocked",true);saveConfig();
+                for(Player other:arena.getPlayers())stripKey(other);updateGates();
+                title(ChatColor.GOLD+"VALLEY UNLOCKED",ChatColor.GREEN+"The village is open to everyone!");}
+            return;
         }
+        if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&b.getType()==Material.CHEST)return;
+        if(e.getAction()==Action.RIGHT_CLICK_AIR||e.getAction()==Action.RIGHT_CLICK_BLOCK){
+            if(item!=null&&(item.getType().isEdible()||item.getType()==Material.BOW||item.getType()==Material.SHIELD)){
+                e.setUseInteractedBlock(Event.Result.DENY);e.setUseItemInHand(Event.Result.ALLOW);return;
+            }
+        }
+        e.setCancelled(true);
     }
-    @EventHandler public void breakBlock(BlockBreakEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void place(BlockPlaceEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void bucketFill(PlayerBucketFillEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler public void bucketEmpty(PlayerBucketEmptyEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler public void drop(PlayerDropItemEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler public void pickup(EntityPickupItemEvent e){if(in(e.getEntity()))e.setCancelled(true);}
-    @EventHandler public void entityInteract(PlayerInteractEntityEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler public void armorStand(PlayerArmorStandManipulateEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler public void explosion(EntityExplodeEvent e){if(in(e.getLocation().getWorld()))e.setCancelled(true);}
-    @EventHandler public void blockExplosion(BlockExplodeEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void piston(BlockPistonExtendEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void retract(BlockPistonRetractEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void burn(BlockBurnEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void ignite(BlockIgniteEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void changeBlock(EntityChangeBlockEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void spawn(CreatureSpawnEvent e){if(in(e.getLocation().getWorld())&&e.getSpawnReason()!=CreatureSpawnEvent.SpawnReason.CUSTOM)e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void click(InventoryClickEvent e){
+        if(!(e.getWhoClicked() instanceof Player p)||!in(p)||!(e.getView().getTopInventory().getHolder() instanceof Chest))return;
+        boolean top=e.getRawSlot()>=0&&e.getRawSlot()<e.getView().getTopInventory().getSize();
+        if(top&&(e.getCursor()!=null&&!e.getCursor().getType().isAir()||e.getClick()==ClickType.NUMBER_KEY||e.getClick()==ClickType.SWAP_OFFHAND||e.getClick()==ClickType.DROP||e.getClick()==ClickType.CONTROL_DROP)
+            ||!top&&e.isShiftClick()||e.getClick()==ClickType.DOUBLE_CLICK)e.setCancelled(true);
+    }
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void drag(InventoryDragEvent e){
+        if(e.getWhoClicked() instanceof Player p&&in(p)&&e.getView().getTopInventory().getHolder() instanceof Chest&&
+            e.getRawSlots().stream().anyMatch(i->i<e.getView().getTopInventory().getSize()))e.setCancelled(true);
+    }
+    @EventHandler(priority=EventPriority.HIGHEST) public void drop(PlayerDropItemEvent e){if(in(e.getPlayer())&&isKey(e.getItemDrop().getItemStack()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void blockBreak(BlockBreakEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void blockDamage(BlockDamageEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void place(BlockPlaceEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void bucketFill(PlayerBucketFillEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void bucketEmpty(PlayerBucketEmptyEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void entityInteract(PlayerInteractEntityEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void explosion(EntityExplodeEvent e){if(in(e.getLocation().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void blockExplosion(BlockExplodeEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void piston(BlockPistonExtendEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void retract(BlockPistonRetractEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void burn(BlockBurnEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void ignite(BlockIgniteEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void changeBlock(EntityChangeBlockEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void spawn(CreatureSpawnEvent e){if(in(e.getLocation().getWorld())&&e.getSpawnReason()!=CreatureSpawnEvent.SpawnReason.CUSTOM)e.setCancelled(true);}
 }

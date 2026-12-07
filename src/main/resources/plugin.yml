@@ -1,13 +1,5 @@
 name: ProceduralMaze
-version: 1.0.0
+version: 2.0.0
 main: org.pawling.maze.ProceduralMaze
 api-version: '1.21'
-description: The Valley day/night survival maze
-commands:
-  maze:
-    description: Join, leave or check the Valley
-    usage: /maze <join|leave|status>
-    permission: proceduralmaze.play
-permissions:
-  proceduralmaze.play:
-    default: true
+description: The Valley - automatic classroom maze survival

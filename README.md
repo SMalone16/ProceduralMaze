@@ -1,46 +1,26 @@
-# Procedural Maze — The Valley
+# Procedural Maze — The Valley (Playtest 2)
 
-A survival challenge for TigerCraft / Eaglercraft Classroom Server (Paper 1.21.11, Java 21, browser client 1.12.2).
+Paper 1.21.11 / Java 21, for the TigerCraft Eaglercraft 1.12.2 browser client. Select this plugin in the classroom startup picker for a dedicated survival session. No join/leave commands. Players automatically enter the new maze world at the outside entrance; the main world and old 50x50 maze remain untouched. Use this plugin on its own for the first test.
 
-## Refined design brief
+## Rules
+- Seeded 300×300 footprint, stone roof and walls, sparse torches, 1–3-block-wide connections and 2–4-block-high tunnels. Glass skylights appear over maze loot chests only. The central 58×58 village is open to the sky.
+- Players start in a bounded entrance apron outside the maze. Explore during the five-minute day, find food, clocks and random gear in chests. One gold-marked chest contains only the Valley Key. It lies on a bounded route from the north entrance. Use it on any sealed center gate during daytime; one unlock opens all four gates for everyone and persists across restarts. If the holder leaves, the key is reclaimed and restored when its chest is loaded. The gates still close each four-minute night.
+- The 30-second warning uses a large title, sound and final ten-second countdown. Four to twelve beasts per night based on exposed player count, staggered near players; 24 HP, six raw damage before armor. Defeat them with chest weapons; no infinite respawns. The closest active beast has a personal boss bar with its health and distance.
+- The village contains timber cottages, paths, well, farm, village supply chests, gradual healing and hunger recovery. Beasts cannot target players in the village. Empty loaded supply chests refill at dawn. Death returns players to the outside entrance with inventory retained. No custom resource pack, models or thirst meter.
+- Adventure mode plus high-priority block, teleport and interaction protections prevent breaking, placing and escape. Ordinary items may be carried between modes; this is not an inventory-isolated economy. Players' original game mode is restored when leaving the server or on plugin shutdown. Do not use alongside plugins that intentionally alter player modes, inventory or travel without testing.
+- Day/night time is confined to the maze world and pauses when empty. Layout is generated on demand per chunk, not by editing 90,000 columns synchronously at startup. Initial exploration may still generate chunks.
 
-Explore by day, return to the Valley before dusk, or survive the night while an invulnerable wolf hunts you. Players can cooperate, warn one another and find routes.
+## Installation
+Use Java 21 and `mvn clean verify`. The Actions workflow publishes `dist/ProceduralMaze-2.0.0.jar` on main. Stop the server before changing plugins; back up all worlds/config. The new dedicated world is `procedural_maze_v2`, and the earlier `procedural_maze` is not deleted. Selecting the plugin automatically routes all connecting players to the maze; disabling it restores ordinary server play on next boot. The original world spawn is not overwritten.
 
-| Mechanic | Rule |
-|---|---|
-| Entry | /maze join takes players to the Valley in a separate world. /maze leave returns them to the main world's spawn and forfeits the attempt. |
-| Layout | Seeded 50×50 mossy stone and leaf maze, generated once. Two-block-wide passages, three-block walls, glass ceiling, central safe camp, four gates. |
-| Day | Five minutes; gates open. A 30-second warning precedes dusk. |
-| Night | Four minutes; gates close. One hostile wolf hunts players in corridors. Camp remains safe. |
-| Hunter | Invulnerable, standard visible wolf model, ten raw damage points (five hearts before armor). Despawns at dawn or when no targets remain. |
-| Camp | Right-click the hay bale supply station to restore hunger; 15-second personal cooldown. No eating in corridors. No custom thirst meter. |
-| Survival | Players caught in corridors at dusk who remain there alive until dawn earn a survival message and a session point. Leaving, dying or disconnecting forfeits the attempt. |
-| Reset | Dawn opens gates and removes the hunter. The maze stays unchanged; cycles advance only while players are present. |
-| Protection | No building, mining, dropping/picking up items, PvP or teleporting into corridors. Death keeps carried items and returns players to camp. |
-
-### Scope decisions
-The brief proposed flattening land near spawn, piston gates and a huge wolf. To protect existing builds and avoid redstone/client compatibility issues, this version uses an isolated world, block-state gates with sound, and a normal-sized wolf with server-side combat behavior. There is no custom client, global time change, custom thirst, farming economy, or automatic terrain replacement. Points are session-only, with no physical rewards. No student names or classroom document links are published here.
-
-## Commands
-- /maze join — enter camp (first use prepares the world; retry when ready).
-- /maze leave — return to main-world spawn, forfeit the attempt.
-- /maze status — show phase, time remaining and survival points.
-
-Survival/adventure players only. The maze is an opt-in attraction rather than a mandatory replacement spawn. Joining an existing night puts players in camp, not the corridors.
-
-## Build and installation
-Requires JDK 21 and Maven. Run `mvn clean verify`. Copy `target/ProceduralMaze-1.0.0.jar` to the Paper backend's `server/plugins/` directory while stopped. Do not install on Velocity. If startup manages plugin installation, add this opt-in entry to `classroom/plugins.conf` only after the distribution JAR exists:
-
+Catalog entry:
 ```
-proceduralmaze|Procedural Maze - The Valley|SMalone16/ProceduralMaze|main|dist/ProceduralMaze-1.0.0.jar|1.0.0|0|ProceduralMaze
+proceduralmaze|Procedural Maze - The Valley|SMalone16/ProceduralMaze|main|dist/ProceduralMaze-2.0.0.jar|2.0.0|0|ProceduralMaze
 ```
 
-The target server repository is intentionally unchanged. Back up the server before testing. The dedicated world is named `procedural_maze`; do not reuse that name. Keep its folder and plugin config together. Return players to the main world before disabling/removing the plugin. The original world, inventory contents and world time are not reset. A server restart starts a new day.
-
-## Acceptance tests
-- Verify seeded layout, connectivity, gates and camp in native Java and browser clients.
-- Verify day, warning, night, dawn and phase pause when empty.
-- At dusk, place one player in camp and one outside; only the latter should be targeted.
-- Check death, disconnect, leave, restart, food cooldown and re-entry. Check no item loss/duplication.
-- Try breaking/placing blocks, buckets, pearls, teleporting, climbing, PvP and crossing closed gates.
-- Test with 20 players on the 4-core Codespace; measure MSPT/TPS during initial construction and pursuit, and confirm existing plugins still work. No performance guarantee until measured.
+## Test checklist
+1. Fresh and returning player spawn, no /maze join or /maze leave, no escape by breaking, jumping, buckets or teleports.
+2. Verify 1/2/3-wide connections, 2/3/4-high ceilings, glass skylights, torches, key-only chest, key recovery after quit and all four gates.
+3. Test weapon and food use, chest inventory, death, reconnect, dawn refills, warning and boss bars on browser client.
+4. Verify village safety and that wolves can be defeated, do not enter camp, and spawn near separated groups.
+5. With 20 players measure MSPT/TPS during chunk exploration and pursuit. Verify plugin shutdown and normal-world return. Unit tests verify 100 layouts, connectivity, key distance, deterministic generation and phase clock; they do not replace live testing.

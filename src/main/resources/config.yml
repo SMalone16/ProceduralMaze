@@ -1,4 +1,5 @@
-# Internal ownership and construction markers; do not edit while running.
-owned: false
-built: false
-seed: 0
+# V2 ownership, seed and shared unlock state. Keep with procedural_maze_v2.
+v2:
+  owned: false
+  seed: 0
+  unlocked: false
