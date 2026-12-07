@@ -76,7 +76,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         arena.setGameRule(GameRule.DO_FIRE_TICK,false);
         arena.setGameRule(GameRule.MOB_GRIEFING,false);
         arena.setGameRule(GameRule.KEEP_INVENTORY,true);
-        arena.setStorm(false);arena.setThundering(false);arena.setPVP(false);
+        arena.setStorm(false);arena.setThundering(false);arena.setPVP(false);arena.setDifficulty(Difficulty.NORMAL);
         arena.setTime(1000);arena.setSpawnLocation(24,Y+1,24);
         for(Wolf wolf:arena.getEntitiesByClass(Wolf.class))
             if(wolf.getScoreboardTags().contains("procedural_maze_hunter"))wolf.remove();
@@ -168,7 +168,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private void hunt(){
         List<Player> candidates=exposed();
         if(candidates.isEmpty()){removeHunter();return;}
-        if(hunter==null||!hunter.isValid()||camp(hunter.getLocation())){
+        if(hunter==null||!hunter.isValid()||camp(hunter.getLocation())||!layout.passable(hunter.getLocation().getBlockX(),hunter.getLocation().getBlockZ(),true)){
             removeHunter();
             Player target=candidates.getFirst();
             Location spawn=null;
@@ -272,7 +272,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
     public void consume(PlayerItemConsumeEvent e){if(in(e.getPlayer())&&!camp(e.getPlayer().getLocation()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
+    @EventHandler(priority=EventPriority.HIGHEST)
     public void interact(PlayerInteractEvent e){
         Player p=e.getPlayer();if(!in(p))return;
         // Cancel all block and item interactions except normal eating in camp.
@@ -289,7 +289,8 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     }
     @EventHandler public void breakBlock(BlockBreakEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
     @EventHandler public void place(BlockPlaceEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler public void bucket(PlayerBucketEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler public void bucketFill(PlayerBucketFillEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler public void bucketEmpty(PlayerBucketEmptyEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
     @EventHandler public void drop(PlayerDropItemEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
     @EventHandler public void pickup(EntityPickupItemEvent e){if(in(e.getEntity()))e.setCancelled(true);}
     @EventHandler public void entityInteract(PlayerInteractEntityEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
