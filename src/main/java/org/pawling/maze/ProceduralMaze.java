@@ -4,7 +4,8 @@ import java.io.File;
 import java.util.*;
 import org.bukkit.*;
 import org.bukkit.attribute.Attribute;
-import org.bukkit.block.*;
+import org.bukkit.block.Block;
+import org.bukkit.block.Chest;
 import org.bukkit.boss.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
@@ -237,7 +238,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         arena.setTime(clock.night()?13000L+(PhaseClock.NIGHT-clock.remaining())*40L:(PhaseClock.DAY-clock.remaining())*42L);
         if(clock.night()&&seconds%2==0)hunt();
         if(seconds%5==0)recoverKey();
-        for(Player p:players)if(camp(p.getLocation())&&seconds%5==0){
+        for(Player p:players)if(!p.isDead()&&camp(p.getLocation())&&seconds%5==0){
             p.setFoodLevel(Math.min(20,p.getFoodLevel()+1));p.setHealth(Math.min(p.getAttribute(Attribute.MAX_HEALTH).getValue(),p.getHealth()+1));
         }
         updateBars(players);
@@ -272,7 +273,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         Location t=target.getLocation();
         for(int attempt=0;attempt<100;attempt++){
             int x=t.getBlockX()+random.nextInt(49)-24,z=t.getBlockZ()+random.nextInt(49)-24;
-            if(camp(new Location(arena,x,Y+1,z))||!layout.passable(x,z,true)||layout.chest(x,z)||!arena.isChunkLoaded(x>>4,z>>4))continue;
+            if(MazeLayout.camp(x,z)||!layout.passable(x,z,true)||layout.chest(x,z)||!arena.isChunkLoaded(x>>4,z>>4))continue;
             if(!arena.getBlockAt(x,Y+1,z).isPassable()||!arena.getBlockAt(x,Y+2,z).isPassable())continue;
             Location l=new Location(arena,x+0.5,Y+1,z+0.5);
             if(targets.stream().anyMatch(p->p.getLocation().distanceSquared(l)<64))continue;
