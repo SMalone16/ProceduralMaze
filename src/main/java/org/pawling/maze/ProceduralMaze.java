@@ -16,6 +16,9 @@ import org.bukkit.event.player.*;
 import org.bukkit.event.world.*;
 import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.Damageable;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -102,7 +105,21 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         if(!ready||!p.isOnline()||p.isDead())return;
         adventure(p);
         if(!in(p)||!legal(p.getLocation())||camp(p.getLocation())&& !unlocked)moveTo(p,start());
-        p.sendTitle(ChatColor.GOLD+"THE VALLEY",ChatColor.GRAY+"Find the key. Reach the village before night.",10,65,15);
+        renameKeys(p.getInventory());
+        p.sendTitle(ChatColor.GOLD+"THE GLADE",ChatColor.YELLOW+(unlocked?"Reach the Glade before night!":"Find the key before nightfall!"),10,85,15);
+        p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+(unlocked?
+            "The gates have been unlocked. Escape the maze into the Glade before nightfall!":
+            "You have until nightfall to find the ONE key hidden in a chest and escape the maze into the Glade. Use the key on a sealed gate to open it for everyone."));
+        p.sendMessage(ChatColor.GRAY+(clock.night()?"It is night. Survive until dawn to enter the Glade.":"Daylight remaining: "+timeLeft()+"."));
+        objective(p);
+    }
+    private String timeLeft(){return String.format(Locale.ROOT,"%d:%02d",clock.remaining()/60,clock.remaining()%60);}
+    private void objective(Player p){
+        boolean safe=camp(p.getLocation());
+        String task=clock.night()?(safe?"Safe in the Glade":"Survive until dawn"):
+            (safe?"Safe in the Glade":unlocked?"Escape to the Glade":holdsKey(p)?"Use the key at a Glade gate":"Find the ONE key in a chest");
+        p.sendActionBar(Component.text(task+"  |  "+(clock.night()?"Dawn in ":"Nightfall in ")+timeLeft(),
+            safe?NamedTextColor.GREEN:clock.night()||clock.remaining()<=30?NamedTextColor.RED:NamedTextColor.GOLD));
     }
     private boolean legal(Location l){
         int x=l.getBlockX(),z=l.getBlockZ();
@@ -111,7 +128,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         if(MazeLayout.apron(x,z))return l.getY()<=Y+3;
         return l.getY()<=Y+layout.height(x,z)-0.75;
     }
-    private void announce(String message){for(Player p:arena.getPlayers())p.sendMessage(ChatColor.GOLD+"[Valley] "+ChatColor.WHITE+message);}
+    private void announce(String message){for(Player p:arena.getPlayers())p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+message);}
     private void title(String title,String subtitle){for(Player p:arena.getPlayers())p.sendTitle(title,subtitle,5,55,10);}
     private void set(int x,int y,int z,Material m){arena.getBlockAt(x,y,z).setType(m,false);}
     private void init(Chunk c){
@@ -120,8 +137,16 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         int x0=c.getX()*16,z0=c.getZ()*16;
         for(int x=x0;x<x0+16;x++)for(int z=z0;z<z0+16;z++){
             if(MazeLayout.gate(x,z))for(int y=Y+1;y<=Y+4;y++)set(x,y,z,closed()?Material.MOSSY_STONE_BRICKS:Material.AIR);
-            if(!first)continue;
             MazeLayout.Pos pos=new MazeLayout.Pos(x,z);
+            if(!first){
+                if((layout.chest(x,z)||villageChests.contains(pos))&&arena.getBlockAt(x,Y+1,z).getState() instanceof Chest chest){
+                    if(pos.equals(layout.key())&&!Objects.equals(chest.getCustomName(),ChatColor.GOLD+"The Glade Key")){
+                        chest.setCustomName(ChatColor.GOLD+"The Glade Key");chest.update();
+                    }
+                    refreshLoot(chest.getBlockInventory());
+                }
+                continue;
+            }
             if(layout.chest(x,z)||villageChests.contains(pos))placeChest(pos);
             else if(layout.torch(x,z)||MazeLayout.camp(x,z)&&((x==144||x==154)&&z%8==0||(z==144||z==154)&&x%8==0)
                     ||MazeLayout.apron(x,z)&&(x==136||x==158)&&z==-6){
@@ -134,17 +159,50 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     @EventHandler public void chunk(ChunkLoadEvent e){if(in(e.getWorld()))init(e.getChunk());}
     private ItemStack keyItem(){
         ItemStack key=new ItemStack(Material.TRIPWIRE_HOOK);ItemMeta meta=key.getItemMeta();
-        meta.setDisplayName(ChatColor.GOLD+"Valley Key");
-        meta.setLore(List.of(ChatColor.GRAY+"Use at a sealed village gate before dusk."));
+        meta.setDisplayName(ChatColor.GOLD+"Glade Key");
+        meta.setLore(List.of(ChatColor.GRAY+"Use at a sealed Glade gate before nightfall."));
         meta.getPersistentDataContainer().set(itemKey,PersistentDataType.BYTE,(byte)1);
         key.setItemMeta(meta);return key;
     }
     private boolean isKey(ItemStack item){return item!=null&&item.hasItemMeta()&&item.getItemMeta().getPersistentDataContainer().has(itemKey,PersistentDataType.BYTE);}
+    // Keep the old PDC key identifier so existing saved keys still work.
+    private void renameKeys(Inventory inv){
+        for(int slot=0;slot<inv.getSize();slot++){
+            ItemStack item=inv.getItem(slot);
+            if(isKey(item)&&!Objects.equals(item.getItemMeta().getDisplayName(),ChatColor.GOLD+"Glade Key")){
+                ItemMeta meta=item.getItemMeta();meta.setDisplayName(ChatColor.GOLD+"Glade Key");
+                meta.setLore(List.of(ChatColor.GRAY+"Use at a sealed Glade gate before nightfall."));
+                item.setItemMeta(meta);inv.setItem(slot,item);
+            }
+        }
+    }
+    // A maze loot shield has half the normal maximum durability, not merely
+    // pre-existing damage. This also upgrades shields in old supply chests.
+    private ItemStack halfShield(ItemStack item){
+        if(item==null||item.getType()!=Material.SHIELD||!(item.getItemMeta() instanceof Damageable meta))return item;
+        int normal=Material.SHIELD.getMaxDurability();
+        int limit=normal/2;
+        if(meta.hasMaxDamage()&&meta.getMaxDamage()==limit)return item;
+        int previousMax=meta.hasMaxDamage()?meta.getMaxDamage():normal;
+        int damage=(int)Math.round((double)meta.getDamage()*limit/Math.max(1,previousMax));
+        meta.setMaxDamage(limit);meta.setDamage(Math.min(limit-1,Math.max(0,damage)));
+        item.setItemMeta(meta);return item;
+    }
+    private void refreshLoot(Inventory inv){
+        renameKeys(inv);
+        for(int slot=0;slot<inv.getSize();slot++){
+            ItemStack item=inv.getItem(slot);
+            if(item!=null&&item.getType()==Material.SHIELD&&item.getItemMeta() instanceof Damageable meta&&
+                (!meta.hasMaxDamage()||meta.getMaxDamage()!=Material.SHIELD.getMaxDurability()/2)){
+                inv.setItem(slot,halfShield(item));
+            }
+        }
+    }
     private void placeChest(MazeLayout.Pos pos){
         set(pos.x(),Y+1,pos.z(),Material.CHEST);
         if(arena.getBlockAt(pos.x(),Y+1,pos.z()).getState() instanceof Chest chest){
             if(pos.equals(layout.key())){
-                chest.setCustomName(ChatColor.GOLD+"The Valley Key");chest.update();
+                chest.setCustomName(ChatColor.GOLD+"The Glade Key");chest.update();
                 if(!unlocked)chest.getBlockInventory().setItem(13,keyItem());
             }else{
                 chest.setCustomName(MazeLayout.camp(pos.x(),pos.z())?"Village supplies":"Lost supplies");chest.update();
@@ -162,7 +220,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         inv.setItem(2,new ItemStack(foods[random.nextInt(foods.length)],village?8:2+random.nextInt(4)));
         inv.setItem(11,new ItemStack(foods[random.nextInt(foods.length)],village?6:1+random.nextInt(3)));
         if(village||random.nextDouble()<0.8){
-            Material g=gear[random.nextInt(gear.length)];inv.setItem(15,new ItemStack(g));
+            Material g=gear[random.nextInt(gear.length)];inv.setItem(15,halfShield(new ItemStack(g)));
             if(g==Material.BOW)inv.setItem(16,new ItemStack(Material.ARROW,12));
         }
         if(village||pos.equals(new MazeLayout.Pos(146,1))||random.nextDouble()<0.38)inv.setItem(22,new ItemStack(Material.CLOCK));
@@ -217,9 +275,9 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         List<Player> players=arena.getPlayers();if(players.isEmpty()){removeBeasts();return;}
         PhaseClock.Event event=clock.second(true);seconds++;
         if(event==PhaseClock.Event.WARNING){
-            title(ChatColor.DARK_RED+""+ChatColor.BOLD+"30 SECONDS",ChatColor.GOLD+"Get to the Valley before the gates close!");
+            title(ChatColor.DARK_RED+""+ChatColor.BOLD+"30 SECONDS",ChatColor.GOLD+(unlocked?"Escape to the Glade!":"Find the key and escape!"));
             for(Player p:players)p.playSound(p.getLocation(),Sound.ENTITY_ENDER_DRAGON_GROWL,0.55f,0.65f);
-            announce("30 seconds until night. Find shelter!");
+            announce(unlocked?"30 seconds until night. Escape into the Glade!":"30 seconds until night. Find the one key and unlock the Glade!");
         }
         if(!clock.night()&&clock.remaining()<=10&&clock.remaining()>0)
             for(Player p:players)if(!camp(p.getLocation()))p.sendTitle(ChatColor.RED+""+ChatColor.BOLD+clock.remaining(),ChatColor.GRAY+"The Beast is coming...",0,20,0);
@@ -231,7 +289,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         }
         if(event==PhaseClock.Event.DAWN){
             removeBeasts();updateGates();refillLoaded();
-            title(ChatColor.GOLD+"DAWN",ChatColor.GREEN+"You made it to sunrise.");
+            title(ChatColor.GOLD+"DAWN",ChatColor.GREEN+(unlocked?"The Glade gates are open!":"Find the key before nightfall!"));
             for(Player p:exposed())if(survivors.contains(p.getUniqueId()))p.sendMessage(ChatColor.GREEN+"You survived the night!");
             survivors.clear();
         }
@@ -241,6 +299,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         for(Player p:players)if(!p.isDead()&&camp(p.getLocation())&&seconds%5==0){
             p.setFoodLevel(Math.min(20,p.getFoodLevel()+1));p.setHealth(Math.min(p.getAttribute(Attribute.MAX_HEALTH).getValue(),p.getHealth()+1));
         }
+        for(Player p:players)objective(p);
         updateBars(players);
     }
     private void removeBeasts(){for(Wolf w:beasts)w.remove();beasts.clear();}
@@ -347,7 +406,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
             if(clock.night()){p.sendMessage(ChatColor.RED+"The gates cannot open at night.");return;}
             if(!unlocked){unlocked=true;getConfig().set("v2.unlocked",true);saveConfig();
                 for(Player other:arena.getPlayers())stripKey(other);updateGates();
-                title(ChatColor.GOLD+"VALLEY UNLOCKED",ChatColor.GREEN+"The village is open to everyone!");}
+                title(ChatColor.GOLD+"GLADE UNLOCKED",ChatColor.GREEN+"Escape the maze into the Glade!");}
             return;
         }
         if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&b.getType()==Material.CHEST)return;

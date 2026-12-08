@@ -1,5 +1,5 @@
 name: ProceduralMaze
-version: 2.0.0
+version: 2.0.1
 main: org.pawling.maze.ProceduralMaze
 api-version: '1.21'
-description: The Valley - automatic classroom maze survival
+description: The Glade - automatic classroom maze survival
