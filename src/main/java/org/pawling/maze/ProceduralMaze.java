@@ -37,7 +37,8 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private World arena,main;
     private MazeLayout layout;
     private NamespacedKey chunkKey,itemKey,modeKey;
-    private boolean ready,unlocked;
+    private boolean ready;
+    private final GateWindow window=new GateWindow();
     private int nightBudget,spawned,seconds;
     private long seed;
 
@@ -56,7 +57,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
             getLogger().severe("Maze world missing; restore world/config together.");getServer().getPluginManager().disablePlugin(this);return;
         }
         if(!owned){getConfig().set("v2.seed",random.nextLong());getConfig().set("v2.owned",true);saveConfig();}
-        seed=getConfig().getLong("v2.seed");layout=new MazeLayout(seed);unlocked=getConfig().getBoolean("v2.unlocked");
+        seed=getConfig().getLong("v2.seed");layout=new MazeLayout(seed); // legacy permanent unlock flag is intentionally ignored
         arena=Bukkit.createWorld(new WorldCreator(WORLD).generator(new MazeGenerator(layout)).generateStructures(false));
         if(arena==null){getLogger().severe("Maze world creation failed.");getServer().getPluginManager().disablePlugin(this);return;}
         arena.setGameRule(GameRule.DO_DAYLIGHT_CYCLE,false);
@@ -85,7 +86,8 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private boolean in(World w){return arena!=null&&arena.equals(w);}
     private boolean in(Entity e){return in(e.getWorld());}
     private boolean camp(Location l){return MazeLayout.camp(l.getBlockX(),l.getBlockZ());}
-    private boolean closed(){return clock.night()||!unlocked;}
+    private boolean gateOpen(int x,int z){return window.isOpen(MazeLayout.gateAt(x,z),clock.night());}
+    private boolean anyOpen(){return window.active()!=null&&!clock.night();}
     private Location start(){return new Location(arena,147.5,Y+1,-7.5,0,0);}
     private void moveTo(Player p,Location to){
         transfer.add(p.getUniqueId());try{p.teleport(to);}finally{transfer.remove(p.getUniqueId());}
@@ -104,12 +106,10 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private void enter(Player p){
         if(!ready||!p.isOnline()||p.isDead())return;
         adventure(p);
-        if(!in(p)||!legal(p.getLocation())||camp(p.getLocation())&& !unlocked)moveTo(p,start());
+        if(!in(p)||!legal(p.getLocation()))moveTo(p,start());
         renameKeys(p.getInventory());
-        p.sendTitle(ChatColor.GOLD+"THE GLADE",ChatColor.YELLOW+(unlocked?"Reach the Glade before night!":"Find the key before nightfall!"),10,85,15);
-        p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+(unlocked?
-            "The gates have been unlocked. Escape the maze into the Glade before nightfall!":
-            "You have until nightfall to find the ONE key hidden in a chest and escape the maze into the Glade. Use the key on a sealed gate to open it for everyone."));
+        p.sendTitle(ChatColor.GOLD+"THE GLADE",ChatColor.YELLOW+"Find the key before nightfall!",10,85,15);
+        p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+"Find the ONE key in a chest. Follow the gold floor trail to the glowing iron exit; right-click it while holding the key. It opens for 60 seconds or until nightfall. Others can follow while open.");
         p.sendMessage(ChatColor.GRAY+(clock.night()?"It is night. Survive until dawn to enter the Glade.":"Daylight remaining: "+timeLeft()+"."));
         objective(p);
     }
@@ -117,13 +117,13 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private void objective(Player p){
         boolean safe=camp(p.getLocation());
         String task=clock.night()?(safe?"Safe in the Glade":"Survive until dawn"):
-            (safe?"Safe in the Glade":unlocked?"Escape to the Glade":holdsKey(p)?"Use the key at a Glade gate":"Find the ONE key in a chest");
+            (safe?"Safe in the Glade":anyOpen()?"Exit open: "+window.remaining()+"s":holdsKey(p)?"Follow gold trail to iron exit":"Find the ONE key in a chest");
         p.sendActionBar(Component.text(task+"  |  "+(clock.night()?"Dawn in ":"Nightfall in ")+timeLeft(),
             safe?NamedTextColor.GREEN:clock.night()||clock.remaining()<=30?NamedTextColor.RED:NamedTextColor.GOLD));
     }
     private boolean legal(Location l){
         int x=l.getBlockX(),z=l.getBlockZ();
-        if(!layout.passable(x,z,closed())||l.getY()<Y+0.99)return false;
+        if(!layout.passable(x,z,false)||MazeLayout.gate(x,z)&&!gateOpen(x,z)||l.getY()<Y+0.99)return false;
         if(camp(l))return l.getY()<=Y+6;
         if(MazeLayout.apron(x,z))return l.getY()<=Y+3;
         return l.getY()<=Y+layout.height(x,z)-0.75;
@@ -136,7 +136,15 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         boolean first=!c.getPersistentDataContainer().has(chunkKey,PersistentDataType.BYTE);
         int x0=c.getX()*16,z0=c.getZ()*16;
         for(int x=x0;x<x0+16;x++)for(int z=z0;z<z0+16;z++){
-            if(MazeLayout.gate(x,z))for(int y=Y+1;y<=Y+4;y++)set(x,y,z,closed()?Material.MOSSY_STONE_BRICKS:Material.AIR);
+            if(MazeLayout.gate(x,z)){
+                set(x,Y,z,Material.GOLD_BLOCK);set(x,Y+5,z,Material.GLOWSTONE);
+                for(int y=Y+1;y<=Y+4;y++)set(x,y,z,gateOpen(x,z)?Material.AIR:Material.IRON_BLOCK);
+            }else if(layout.trail(x,z)||MazeLayout.marker(x,z)&&layout.open(x,z)){
+                set(x,Y,z,Material.GOLD_BLOCK);
+                // Light the route by replacing the existing stone ceiling, not narrowing the passage.
+                if(!layout.chest(x,z)&&layout.height(x,z)>0&&(x+z)%4==0)
+                    set(x,Y+layout.height(x,z)+1,z,Material.GLOWSTONE);
+            }
             MazeLayout.Pos pos=new MazeLayout.Pos(x,z);
             if(!first){
                 if((layout.chest(x,z)||villageChests.contains(pos))&&arena.getBlockAt(x,Y+1,z).getState() instanceof Chest chest){
@@ -160,7 +168,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private ItemStack keyItem(){
         ItemStack key=new ItemStack(Material.TRIPWIRE_HOOK);ItemMeta meta=key.getItemMeta();
         meta.setDisplayName(ChatColor.GOLD+"Glade Key");
-        meta.setLore(List.of(ChatColor.GRAY+"Use at a sealed Glade gate before nightfall."));
+        meta.setLore(List.of(ChatColor.GRAY+"Follow gold blocks; right-click an iron Glade exit."));
         meta.getPersistentDataContainer().set(itemKey,PersistentDataType.BYTE,(byte)1);
         key.setItemMeta(meta);return key;
     }
@@ -171,7 +179,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
             ItemStack item=inv.getItem(slot);
             if(isKey(item)&&!Objects.equals(item.getItemMeta().getDisplayName(),ChatColor.GOLD+"Glade Key")){
                 ItemMeta meta=item.getItemMeta();meta.setDisplayName(ChatColor.GOLD+"Glade Key");
-                meta.setLore(List.of(ChatColor.GRAY+"Use at a sealed Glade gate before nightfall."));
+                meta.setLore(List.of(ChatColor.GRAY+"Follow gold blocks; right-click an iron Glade exit."));
                 item.setItemMeta(meta);inv.setItem(slot,item);
             }
         }
@@ -203,7 +211,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         if(arena.getBlockAt(pos.x(),Y+1,pos.z()).getState() instanceof Chest chest){
             if(pos.equals(layout.key())){
                 chest.setCustomName(ChatColor.GOLD+"The Glade Key");chest.update();
-                if(!unlocked)chest.getBlockInventory().setItem(13,keyItem());
+                if(arena.getPlayers().stream().noneMatch(this::holdsKey))chest.getBlockInventory().setItem(13,keyItem());
             }else{
                 chest.setCustomName(MazeLayout.camp(pos.x(),pos.z())?"Village supplies":"Lost supplies");chest.update();
                 fill(chest,pos);
@@ -246,14 +254,14 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         return false;
     }
     private void recoverKey(){
-        if(unlocked||arena.getPlayers().stream().anyMatch(this::holdsKey))return;
+        if(arena.getPlayers().stream().anyMatch(this::holdsKey))return;
         MazeLayout.Pos k=layout.key();
         if(arena.isChunkLoaded(k.x()>>4,k.z()>>4)&&arena.getBlockAt(k.x(),Y+1,k.z()).getState() instanceof Chest chest
             &&chest.getBlockInventory().isEmpty())chest.getBlockInventory().setItem(13,keyItem());
     }
     private void updateGates(){
         for(Player p:arena.getPlayers()){
-            Location l=p.getLocation();if(closed()&&MazeLayout.gate(l.getBlockX(),l.getBlockZ())){
+            Location l=p.getLocation();if(MazeLayout.gate(l.getBlockX(),l.getBlockZ())&&!gateOpen(l.getBlockX(),l.getBlockZ())){
                 // A player standing in a closing threshold is moved to the side they are nearest.
                 int x=l.getBlockX(),z=l.getBlockZ();
                 int nx=x,nz=z;
@@ -266,18 +274,19 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         }
         for(int x=119;x<=180;x++)for(int z=119;z<=180;z++)
             if(MazeLayout.gate(x,z)&&arena.isChunkLoaded(x>>4,z>>4))
-                for(int y=Y+1;y<=Y+4;y++)set(x,y,z,closed()?Material.MOSSY_STONE_BRICKS:Material.AIR);
-        for(Player p:arena.getPlayers())p.playSound(p.getLocation(),Sound.BLOCK_PISTON_EXTEND,0.8f,closed()?0.65f:1.2f);
+                for(int y=Y+1;y<=Y+4;y++)set(x,y,z,gateOpen(x,z)?Material.AIR:Material.IRON_BLOCK);
+        for(Player p:arena.getPlayers())p.playSound(p.getLocation(),Sound.BLOCK_PISTON_EXTEND,0.8f,anyOpen()?1.2f:0.65f);
     }
     private List<Player> exposed(){return arena.getPlayers().stream().filter(p->!p.isDead()&&!camp(p.getLocation())).toList();}
     private void second(){
         if(!ready)return;
-        List<Player> players=arena.getPlayers();if(players.isEmpty()){removeBeasts();return;}
+        List<Player> players=arena.getPlayers();if(players.isEmpty()){removeBeasts();if(window.close())updateGates();return;}
         PhaseClock.Event event=clock.second(true);seconds++;
+        if(window.tick(clock.night())){updateGates();announce("The Glade exit has closed.");}
         if(event==PhaseClock.Event.WARNING){
-            title(ChatColor.DARK_RED+""+ChatColor.BOLD+"30 SECONDS",ChatColor.GOLD+(unlocked?"Escape to the Glade!":"Find the key and escape!"));
+            title(ChatColor.DARK_RED+""+ChatColor.BOLD+"30 SECONDS",ChatColor.GOLD+(anyOpen()?"Escape to the Glade!":"Find the key and escape!"));
             for(Player p:players)p.playSound(p.getLocation(),Sound.ENTITY_ENDER_DRAGON_GROWL,0.55f,0.65f);
-            announce(unlocked?"30 seconds until night. Escape into the Glade!":"30 seconds until night. Find the one key and unlock the Glade!");
+            announce(anyOpen()?"30 seconds until night. Escape into the Glade!":"30 seconds until night. Find the one key and unlock the Glade!");
         }
         if(!clock.night()&&clock.remaining()<=10&&clock.remaining()>0)
             for(Player p:players)if(!camp(p.getLocation()))p.sendTitle(ChatColor.RED+""+ChatColor.BOLD+clock.remaining(),ChatColor.GRAY+"The Beast is coming...",0,20,0);
@@ -289,7 +298,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         }
         if(event==PhaseClock.Event.DAWN){
             removeBeasts();updateGates();refillLoaded();
-            title(ChatColor.GOLD+"DAWN",ChatColor.GREEN+(unlocked?"The Glade gates are open!":"Find the key before nightfall!"));
+            title(ChatColor.GOLD+"DAWN",ChatColor.GREEN+("Find the key before nightfall!"));
             for(Player p:exposed())if(survivors.contains(p.getUniqueId()))p.sendMessage(ChatColor.GREEN+"You survived the night!");
             survivors.clear();
         }
@@ -366,7 +375,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         if(!ready||e instanceof PlayerTeleportEvent||!in(e.getPlayer())||e.getTo()==null)return;
         Location f=e.getFrom(),t=e.getTo();
         if(f.getBlockX()==t.getBlockX()&&f.getBlockY()==t.getBlockY()&&f.getBlockZ()==t.getBlockZ())return;
-        if(!legal(t)||closed()&&camp(f)!=camp(t)&&!MazeLayout.gate(f.getBlockX(),f.getBlockZ()))e.setCancelled(true);
+        if(!legal(t)||camp(f)!=camp(t)&&!gateOpen(f.getBlockX(),f.getBlockZ())&&!gateOpen(t.getBlockX(),t.getBlockZ()))e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST) public void mode(PlayerGameModeChangeEvent e){
         if(ready&&in(e.getPlayer())&&!transfer.contains(e.getPlayer().getUniqueId())&&e.getNewGameMode()!=GameMode.ADVENTURE)e.setCancelled(true);
@@ -401,12 +410,16 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     public void interact(PlayerInteractEvent e){
         Player p=e.getPlayer();if(!in(p))return;
         Block b=e.getClickedBlock();ItemStack item=e.getItem();
-        if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&MazeLayout.gate(b.getX(),b.getZ())&&isKey(item)){
+        if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&MazeLayout.gate(b.getX(),b.getZ())&&b.getY()>Y&&b.getY()<=Y+4){
             e.setCancelled(true);if(e.getHand()!=EquipmentSlot.HAND)return;
-            if(clock.night()){p.sendMessage(ChatColor.RED+"The gates cannot open at night.");return;}
-            if(!unlocked){unlocked=true;getConfig().set("v2.unlocked",true);saveConfig();
-                for(Player other:arena.getPlayers())stripKey(other);updateGates();
-                title(ChatColor.GOLD+"GLADE UNLOCKED",ChatColor.GREEN+"Escape the maze into the Glade!");}
+            if(!isKey(p.getInventory().getItemInMainHand())){p.sendMessage(ChatColor.GOLD+"Locked. Hold the Glade Key and right-click the iron exit.");return;}
+            if(clock.night()){p.sendMessage(ChatColor.RED+"The exits cannot open at night.");return;}
+            if(!window.open(MazeLayout.gateAt(b.getX(),b.getZ()),clock.night(),clock.remaining())){
+                p.sendMessage(ChatColor.YELLOW+"An exit is already open for "+window.remaining()+"s.");return;
+            }
+            updateGates();
+            title(ChatColor.GOLD+"GLADE EXIT OPEN",ChatColor.GREEN+"Escape now! "+window.remaining()+" seconds remaining.");
+            announce("The "+window.active().name().toLowerCase(Locale.ROOT)+" exit is open for "+window.remaining()+" seconds. Follow the key holder!");
             return;
         }
         if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&b.getType()==Material.CHEST)return;

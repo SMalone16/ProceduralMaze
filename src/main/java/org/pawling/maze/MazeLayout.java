@@ -15,6 +15,7 @@ public final class MazeLayout {
     private final List<Pos> nodes=new ArrayList<>();
     private final Random random;
     private final Pos key;
+    private final Set<Pos> trail;
     private static final int[][] DIR={{1,0},{-1,0},{0,1},{0,-1}};
     public MazeLayout(long seed){
         random=new Random(seed);
@@ -56,6 +57,7 @@ public final class MazeLayout {
         for(int i=CAMP_MIN;i<=CAMP_MAX;i++)for(int j=CAMP_MIN;j<=CAMP_MAX;j++)height[i][j]=4;
         for(int a=119;a<=180;a++)for(int b=119;b<=180;b++)if(gate(a,b))height[a][b]=4;
         for(int a=146;a<=148;a++)height[a][0]=4;
+        trail=computeTrail();
     }
     private static boolean validCell(int x,int z){return x>=0&&z>=0&&x<N&&z<N&&!(x>=24&&x<=35&&z>=24&&z<=35);}
     private void visit(int x,int z){
@@ -77,6 +79,46 @@ public final class MazeLayout {
         return ((x==119||x==120||x==179||x==180)&&z>=146&&z<=148)||
                ((z==119||z==120||z==179||z==180)&&x>=146&&x<=148);
     }
+    public enum Gate { NORTH, SOUTH, EAST, WEST }
+    public static Gate gateAt(int x,int z){
+        if(!gate(x,z))return null;
+        if(z==119||z==120)return Gate.NORTH;
+        if(z==179||z==180)return Gate.SOUTH;
+        return x<=120?Gate.WEST:Gate.EAST;
+    }
+    public static Pos approach(Gate g){return switch(g){
+        case NORTH -> new Pos(147,118); case SOUTH -> new Pos(147,181);
+        case WEST -> new Pos(118,147); case EAST -> new Pos(181,147);
+    };}
+    public static boolean marker(int x,int z){
+        for(Gate g:Gate.values()){
+            Pos p=approach(g);
+            if(Math.abs(x-p.x)<=1&&Math.abs(z-p.z)<=1)return true;
+        }
+        return false;
+    }
+    private Set<Pos> computeTrail(){
+        // A continuous route from beside the key chest to the north gate,
+        // treating chest blocks as solid, and never traversing the locked gates.
+        Pos start=new Pos(key.x+1,key.z),goal=approach(Gate.NORTH);
+        Map<Pos,Pos> parent=new HashMap<>();
+        ArrayDeque<Pos> queue=new ArrayDeque<>();
+        queue.add(start);parent.put(start,start);
+        while(!queue.isEmpty()){
+            Pos p=queue.remove();
+            if(p.equals(goal))break;
+            for(int[] d:DIR){
+                Pos q=new Pos(p.x+d[0],p.z+d[1]);
+                if(q.x<0||q.z<0||!passable(q.x,q.z,true)||chests.contains(q)||parent.containsKey(q))continue;
+                parent.put(q,p);queue.add(q);
+            }
+        }
+        if(!parent.containsKey(goal))throw new IllegalStateException("No walkable key-to-Glade path");
+        Set<Pos> result=new HashSet<>();
+        for(Pos p=goal;!p.equals(start);p=parent.get(p))result.add(p);
+        result.add(start);return Set.copyOf(result);
+    }
+    public boolean trail(int x,int z){return trail.contains(new Pos(x,z));}
     public static boolean apron(int x,int z){return x>=132&&x<=162&&z>=-12&&z<0;}
     public int height(int x,int z){return x>=0&&z>=0&&x<SIZE&&z<SIZE?height[x][z]:0;}
     public boolean open(int x,int z){return height(x,z)>0;}

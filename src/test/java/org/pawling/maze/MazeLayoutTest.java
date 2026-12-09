@@ -35,6 +35,42 @@ class MazeLayoutTest {
             for(MazeLayout.Pos p:maze.chests())assertTrue(maze.open(p.x(),p.z()));
         }
     }
+    @Test void allFourExitsAndMarkedKeyRouteWalkable(){
+        for(int seed=0;seed<100;seed++){
+            MazeLayout maze=new MazeLayout(seed);
+            MazeLayout.Pos start=new MazeLayout.Pos(maze.key().x()+1,maze.key().z());
+            Set<MazeLayout.Pos> visited=new HashSet<>();
+            ArrayDeque<MazeLayout.Pos> q=new ArrayDeque<>();q.add(start);visited.add(start);
+            while(!q.isEmpty()){
+                MazeLayout.Pos p=q.remove();
+                for(int[] dir:new int[][]{{1,0},{-1,0},{0,1},{0,-1}}){
+                    MazeLayout.Pos n=new MazeLayout.Pos(p.x()+dir[0],p.z()+dir[1]);
+                    if(maze.height(n.x(),n.z())>=2&&maze.passable(n.x(),n.z(),true)&&!maze.chest(n.x(),n.z())&&visited.add(n))q.add(n);
+                }
+            }
+            for(MazeLayout.Gate gate:MazeLayout.Gate.values())assertTrue(visited.contains(MazeLayout.approach(gate)),"seed "+seed+" "+gate);
+            visited.clear();q.add(start);visited.add(start);
+            while(!q.isEmpty()){
+                MazeLayout.Pos p=q.remove();
+                for(int[] dir:new int[][]{{1,0},{-1,0},{0,1},{0,-1}}){
+                    MazeLayout.Pos n=new MazeLayout.Pos(p.x()+dir[0],p.z()+dir[1]);
+                    if(maze.trail(n.x(),n.z())&&maze.height(n.x(),n.z())>=2&&!maze.chest(n.x(),n.z())&&visited.add(n))q.add(n);
+                }
+            }
+            assertTrue(visited.contains(MazeLayout.approach(MazeLayout.Gate.NORTH)));
+        }
+    }
+    @Test void gateWindowExpiresAndCannotBeExtended(){
+        GateWindow w=new GateWindow();MazeLayout.Gate n=MazeLayout.Gate.NORTH;
+        assertFalse(w.open(n,true,240));assertTrue(w.open(n,false,200));
+        assertFalse(w.isOpen(MazeLayout.Gate.SOUTH,false));
+        for(int i=0;i<59;i++)assertFalse(w.tick(false));
+        assertEquals(1,w.remaining());assertFalse(w.open(n,false,100));
+        assertTrue(w.tick(false));assertFalse(w.isOpen(n,false));
+        assertTrue(w.open(n,false,20));assertEquals(20,w.remaining());
+        assertTrue(w.tick(true));assertFalse(w.isOpen(n,false));
+        assertTrue(w.open(n,false,1));assertTrue(w.tick(false));assertNull(w.active());
+    }
     @Test void deterministicAndVariableHeights(){
         MazeLayout a=new MazeLayout(42),b=new MazeLayout(42);Set<Integer> heights=new HashSet<>();
         for(int x=0;x<300;x++)for(int z=0;z<300;z++){assertEquals(a.height(x,z),b.height(x,z));heights.add(a.height(x,z));}

@@ -28,10 +28,10 @@ public final class MazeGenerator extends ChunkGenerator {
                 continue;
             }
             int h=layout.height(x,z);
-            data.setBlock(lx,Y,lz,layout.chest(x,z)&&layout.key().equals(new MazeLayout.Pos(x,z))?Material.GOLD_BLOCK:Material.STONE_BRICKS);
+            data.setBlock(lx,Y,lz,layout.trail(x,z)||MazeLayout.gate(x,z)||MazeLayout.marker(x,z)&&h>0||layout.key().equals(new MazeLayout.Pos(x,z))?Material.GOLD_BLOCK:Material.STONE_BRICKS);
             Material stone=(x*31+z*17)%11==0?Material.MOSSY_STONE_BRICKS:Material.STONE_BRICKS;
             if(h==0||MazeLayout.gate(x,z)){
-                for(int y=Y+1;y<=Y+5;y++)data.setBlock(lx,y,lz,stone);
+                for(int y=Y+1;y<=Y+5;y++)data.setBlock(lx,y,lz,MazeLayout.gate(x,z)?(y==Y+5?Material.GLOWSTONE:Material.IRON_BLOCK):stone);
             }else if(z!=0){
                 for(int y=Y+h+1;y<=Y+5;y++)data.setBlock(lx,y,lz,layout.chest(x,z)?Material.GLASS:stone);
             }
