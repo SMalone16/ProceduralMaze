@@ -37,13 +37,13 @@ public final class MazeLayout {
             if(validCell(x,z+1)&&random.nextDouble()<0.32)connect(x,z,x,z+1);
         }
         // A winding but bounded north-to-center route. The key is on this route.
-        int x=29;Pos k=null;
+        int x=29;Pos k=null;int keyDepth=7+random.nextInt(10);
         for(int z=0;z<23;z++){
             if(z%3==2){
                 int nx=Math.max(26,Math.min(32,x+(random.nextBoolean()?1:-1)));
                 if(nx!=x){connect(x,z,nx,z);x=nx;}
             }
-            if(z==11)k=new Pos(5*x+1,5*z+1);
+            if(z==keyDepth)k=new Pos(5*x+1,5*z+1);
             connect(x,z,x,z+1);
         }
         while(x!=29){int nx=x+(x<29?1:-1);connect(x,23,nx,23);x=nx;}
@@ -120,9 +120,10 @@ public final class MazeLayout {
     }
     public boolean trail(int x,int z){return trail.contains(new Pos(x,z));}
     public static boolean apron(int x,int z){return x>=132&&x<=162&&z>=-12&&z<0;}
+    public static boolean exterior(int x,int z){return x>=80&&x<=219&&z>=-100&&z<0;}
     public int height(int x,int z){return x>=0&&z>=0&&x<SIZE&&z<SIZE?height[x][z]:0;}
     public boolean open(int x,int z){return height(x,z)>0;}
-    public boolean passable(int x,int z,boolean closed){return apron(x,z)||open(x,z)&&(!closed||!gate(x,z));}
+    public boolean passable(int x,int z,boolean closed){return exterior(x,z)||open(x,z)&&(!closed||!gate(x,z));}
     public boolean chest(int x,int z){return chests.contains(new Pos(x,z));}
     public boolean torch(int x,int z){return torches.contains(new Pos(x,z));}
     public Pos key(){return key;}

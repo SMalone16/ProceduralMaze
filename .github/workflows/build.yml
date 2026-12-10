@@ -23,17 +23,17 @@ jobs:
       - run: mvn -B clean verify
       - uses: actions/upload-artifact@v4
         with:
-          name: ProceduralMaze-2.0.2
-          path: target/ProceduralMaze-2.0.2.jar
+          name: ProceduralMaze-3.0.0
+          path: target/ProceduralMaze-3.0.0.jar
       - name: Publish verified JAR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           mkdir -p dist
-          cp target/ProceduralMaze-2.0.2.jar dist/ProceduralMaze-2.0.2.jar
+          cp target/ProceduralMaze-3.0.0.jar dist/ProceduralMaze-3.0.0.jar
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add dist/ProceduralMaze-2.0.2.jar
+          git add dist/ProceduralMaze-3.0.0.jar
           if ! git diff --cached --quiet; then
-            git commit -m "Build ProceduralMaze 2.0.2"
+            git commit -m "Build ProceduralMaze 3.0.0"
             git push
           fi

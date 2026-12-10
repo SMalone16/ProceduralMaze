@@ -23,7 +23,7 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class ProceduralMaze extends JavaPlugin implements Listener {
-    private static final String WORLD="procedural_maze_v2", TAG="procedural_maze_beast_v2";
+    private static final String WORLD="procedural_maze_v3", TAG="procedural_maze_beast_v2";
     private static final int Y=MazeGenerator.Y;
     private final PhaseClock clock=new PhaseClock();
     private final Random random=new Random();
@@ -37,7 +37,12 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private World arena,main;
     private MazeLayout layout;
     private NamespacedKey chunkKey,itemKey,modeKey;
-    private boolean ready;
+    private boolean ready, rebuilding, solved;
+    private MazeGenerator generator;
+    private final ArrayDeque<Long> rebuildQueue=new ArrayDeque<>();
+    private final RoundRewards rewards=new RoundRewards();
+    private NamespacedKey roundKey,playerRound;
+    private long round;
     private final GateWindow window=new GateWindow();
     private int nightBudget,spawned,seconds;
     private long seed;
@@ -45,20 +50,23 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     @Override public void onEnable(){
         saveDefaultConfig();
         main=Bukkit.getWorlds().stream().filter(w->w.getEnvironment()==World.Environment.NORMAL&&!w.getName().startsWith("procedural_maze")).findFirst().orElseThrow();
-        chunkKey=new NamespacedKey(this,"maze_v2_initialized");
+        chunkKey=new NamespacedKey(this,"maze_v3_round");
+        roundKey=new NamespacedKey(this,"glade_key_round");playerRound=new NamespacedKey(this,"glade_player_round");
         itemKey=new NamespacedKey(this,"valley_key");
         modeKey=new NamespacedKey(this,"previous_mode");
         File dir=new File(getServer().getWorldContainer(),WORLD);
-        boolean owned=getConfig().getBoolean("v2.owned");
+        boolean owned=getConfig().getBoolean("v3.owned");
         if(!owned&&(dir.exists()||Bukkit.getWorld(WORLD)!=null)){
             getLogger().severe("Refusing to modify an existing unowned maze world.");getServer().getPluginManager().disablePlugin(this);return;
         }
         if(owned&&!dir.isDirectory()){
             getLogger().severe("Maze world missing; restore world/config together.");getServer().getPluginManager().disablePlugin(this);return;
         }
-        if(!owned){getConfig().set("v2.seed",random.nextLong());getConfig().set("v2.owned",true);saveConfig();}
-        seed=getConfig().getLong("v2.seed");layout=new MazeLayout(seed); // legacy permanent unlock flag is intentionally ignored
-        arena=Bukkit.createWorld(new WorldCreator(WORLD).generator(new MazeGenerator(layout)).generateStructures(false));
+        if(!owned){getConfig().set("v3.seed",random.nextLong());getConfig().set("v3.owned",true);saveConfig();}
+        // Restart starts a fresh challenge; the exterior is never regenerated.
+        seed=random.nextLong();round=seed;getConfig().set("v3.seed",seed);saveConfig();
+        layout=new MazeLayout(seed);generator=new MazeGenerator(layout);
+        arena=Bukkit.createWorld(new WorldCreator(WORLD).generator(generator).generateStructures(false));
         if(arena==null){getLogger().severe("Maze world creation failed.");getServer().getPluginManager().disablePlugin(this);return;}
         arena.setGameRule(GameRule.DO_DAYLIGHT_CYCLE,false);
         arena.setGameRule(GameRule.DO_MOB_SPAWNING,false);
@@ -70,11 +78,12 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         arena.setPVP(false);arena.setDifficulty(Difficulty.NORMAL);arena.setStorm(false);arena.setThundering(false);
         arena.setTime(0);arena.setSpawnLocation(147,Y+1,-7);
         getServer().getPluginManager().registerEvents(this,this);
-        for(Chunk c:arena.getLoadedChunks())init(c);
         ready=true;
+        queueLoadedMaze();
         for(Player p:Bukkit.getOnlinePlayers())enter(p);
         Bukkit.getScheduler().runTaskTimer(this,this::second,20L,20L);
-        getLogger().info("Procedural Maze v2 ready; original worlds are unchanged.");
+        Bukkit.getScheduler().runTaskTimer(this,this::rebuildBatch,1L,1L);
+        getLogger().info("Procedural Maze v3 ready; original worlds are unchanged.");
     }
     @Override public void onDisable(){
         ready=false;removeBeasts();
@@ -92,10 +101,12 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private void moveTo(Player p,Location to){
         transfer.add(p.getUniqueId());try{p.teleport(to);}finally{transfer.remove(p.getUniqueId());}
     }
+    private boolean exterior(Location l){return MazeLayout.exterior(l.getBlockX(),l.getBlockZ());}
+    private boolean resource(Block b){return in(b.getWorld())&&b.getX()>80&&b.getX()<219&&b.getZ()>-100&&b.getZ()<-2&&!MazeLayout.apron(b.getX(),b.getZ())&&b.getY()>Y-7&&b.getY()<=Y+10;}
     private void adventure(Player p){
         if(!p.getPersistentDataContainer().has(modeKey,PersistentDataType.STRING))
             p.getPersistentDataContainer().set(modeKey,PersistentDataType.STRING,p.getGameMode().name());
-        transfer.add(p.getUniqueId());try{p.setGameMode(GameMode.ADVENTURE);p.setFlying(false);p.setAllowFlight(false);}finally{transfer.remove(p.getUniqueId());}
+        transfer.add(p.getUniqueId());try{p.setGameMode(exterior(p.getLocation())?GameMode.SURVIVAL:GameMode.ADVENTURE);p.setFlying(false);p.setAllowFlight(false);}finally{transfer.remove(p.getUniqueId());}
     }
     private void restoreMode(Player p){
         String old=p.getPersistentDataContainer().get(modeKey,PersistentDataType.STRING);
@@ -105,81 +116,112 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     }
     private void enter(Player p){
         if(!ready||!p.isOnline()||p.isDead())return;
-        adventure(p);
-        if(!in(p)||!legal(p.getLocation()))moveTo(p,start());
-        renameKeys(p.getInventory());
+        Long previous=p.getPersistentDataContainer().get(playerRound,PersistentDataType.LONG);
+        if(!in(p)||previous==null||previous!=round||!legal(p.getLocation())||rebuilding&&!exterior(p.getLocation())){
+            stripKey(p);moveTo(p,start());
+        }
+        p.getPersistentDataContainer().set(playerRound,PersistentDataType.LONG,round);
+        adventure(p);renameKeys(p.getInventory());
         p.sendTitle(ChatColor.GOLD+"THE GLADE",ChatColor.YELLOW+"Find the key before nightfall!",10,85,15);
-        p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+"Find the ONE key in a chest. Follow the gold floor trail to the glowing iron exit; right-click it while holding the key. It opens for 60 seconds or until nightfall. Others can follow while open.");
+        p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+"Find the ONE key in a chest. Find a glowing iron exit; right-click it while holding the key. It opens for 60 seconds or until nightfall. Others can follow while open.");
         p.sendMessage(ChatColor.GRAY+(clock.night()?"It is night. Survive until dawn to enter the Glade.":"Daylight remaining: "+timeLeft()+"."));
         objective(p);
     }
     private String timeLeft(){return String.format(Locale.ROOT,"%d:%02d",clock.remaining()/60,clock.remaining()%60);}
     private void objective(Player p){
         boolean safe=camp(p.getLocation());
-        String task=clock.night()?(safe?"Safe in the Glade":"Survive until dawn"):
-            (safe?"Safe in the Glade":anyOpen()?"Exit open: "+window.remaining()+"s":holdsKey(p)?"Follow gold trail to iron exit":"Find the ONE key in a chest");
+        String task=rebuilding?"New maze forming":solved&&!clock.night()?(safe?"Safe in the Glade":"Next maze at dawn"):clock.night()?(safe?"Safe in the Glade":"Survive until dawn"):
+            (safe?"Safe in the Glade":anyOpen()?"Exit open: "+window.remaining()+"s":holdsKey(p)?"Find an iron exit":"Find the ONE key in a chest");
         p.sendActionBar(Component.text(task+"  |  "+(clock.night()?"Dawn in ":"Nightfall in ")+timeLeft(),
             safe?NamedTextColor.GREEN:clock.night()||clock.remaining()<=30?NamedTextColor.RED:NamedTextColor.GOLD));
     }
     private boolean legal(Location l){
         int x=l.getBlockX(),z=l.getBlockZ();
+        if(MazeLayout.exterior(x,z))return l.getY()>=Y-6&&l.getY()<=Y+12;
         if(!layout.passable(x,z,false)||MazeLayout.gate(x,z)&&!gateOpen(x,z)||l.getY()<Y+0.99)return false;
         if(camp(l))return l.getY()<=Y+6;
-        if(MazeLayout.apron(x,z))return l.getY()<=Y+3;
+
         return l.getY()<=Y+layout.height(x,z)-0.75;
     }
     private void announce(String message){for(Player p:arena.getPlayers())p.sendMessage(ChatColor.GOLD+"[Glade] "+ChatColor.WHITE+message);}
     private void title(String title,String subtitle){for(Player p:arena.getPlayers())p.sendTitle(title,subtitle,5,55,10);}
     private void set(int x,int y,int z,Material m){arena.getBlockAt(x,y,z).setType(m,false);}
+    private boolean mazeChunk(Chunk c){
+        return c.getX()>=0&&c.getZ()>=0&&c.getX()*16<MazeLayout.SIZE&&c.getZ()*16<MazeLayout.SIZE;
+    }
+    private void queueLoadedMaze(){
+        rebuildQueue.clear();
+        for(Chunk c:arena.getLoadedChunks())if(mazeChunk(c))rebuildQueue.add((((long)c.getX())<<32)|(c.getZ()&0xffffffffL));
+        rebuilding=!rebuildQueue.isEmpty();
+    }
+    private void rebuildBatch(){
+        if(!ready||!rebuilding)return;
+        for(int i=0;i<2&&!rebuildQueue.isEmpty();i++){
+            long packed=rebuildQueue.removeFirst();int x=(int)(packed>>32),z=(int)packed;
+            if(arena.isChunkLoaded(x,z))init(arena.getChunkAt(x,z));
+        }
+        if(rebuildQueue.isEmpty()){rebuilding=false;announce("A new maze is ready. Work together!");}
+    }
     private void init(Chunk c){
-        if(!in(c.getWorld()))return;
-        boolean first=!c.getPersistentDataContainer().has(chunkKey,PersistentDataType.BYTE);
+        if(!in(c.getWorld())||!mazeChunk(c))return;
+        Long stamp=c.getPersistentDataContainer().get(chunkKey,PersistentDataType.LONG);
+        boolean first=stamp==null||stamp!=round;
         int x0=c.getX()*16,z0=c.getZ()*16;
-        for(int x=x0;x<x0+16;x++)for(int z=z0;z<z0+16;z++){
-            if(MazeLayout.gate(x,z)){
-                set(x,Y,z,Material.GOLD_BLOCK);set(x,Y+5,z,Material.GLOWSTONE);
-                for(int y=Y+1;y<=Y+4;y++)set(x,y,z,gateOpen(x,z)?Material.AIR:Material.IRON_BLOCK);
-            }else if(layout.trail(x,z)||MazeLayout.marker(x,z)&&layout.open(x,z)){
-                set(x,Y,z,Material.GOLD_BLOCK);
-                // Light the route by replacing the existing stone ceiling, not narrowing the passage.
-                if(!layout.chest(x,z)&&layout.height(x,z)>0&&(x+z)%4==0)
-                    set(x,Y+layout.height(x,z)+1,z,Material.GLOWSTONE);
-            }
-            MazeLayout.Pos pos=new MazeLayout.Pos(x,z);
-            if(!first){
-                if((layout.chest(x,z)||villageChests.contains(pos))&&arena.getBlockAt(x,Y+1,z).getState() instanceof Chest chest){
-                    if(pos.equals(layout.key())&&!Objects.equals(chest.getCustomName(),ChatColor.GOLD+"The Glade Key")){
-                        chest.setCustomName(ChatColor.GOLD+"The Glade Key");chest.update();
-                    }
-                    refreshLoot(chest.getBlockInventory());
+        for(int x=x0;x<Math.min(x0+16,MazeLayout.SIZE);x++)for(int z=z0;z<Math.min(z0+16,MazeLayout.SIZE);z++){
+            if(first){
+                Block old=arena.getBlockAt(x,Y+1,z);
+                if(old.getState() instanceof Chest chest){chest.getBlockInventory().clear();old.setType(Material.AIR,false);}
+                for(int y=Y;y<=Y+6;y++){
+                    Material material=generator.mazeBlock(layout,x,y,z);
+                    Block block=arena.getBlockAt(x,y,z);
+                    if(block.getType()!=material)block.setType(material,false);
                 }
-                continue;
             }
+            if(MazeLayout.gate(x,z)){
+                for(int y=Y+1;y<=Y+4;y++)set(x,y,z,gateOpen(x,z)?Material.AIR:Material.IRON_BLOCK);
+            }
+            if(!first)continue;
+            MazeLayout.Pos pos=new MazeLayout.Pos(x,z);
             if(layout.chest(x,z)||villageChests.contains(pos))placeChest(pos);
-            else if(layout.torch(x,z)||MazeLayout.camp(x,z)&&((x==144||x==154)&&z%8==0||(z==144||z==154)&&x%8==0)
-                    ||MazeLayout.apron(x,z)&&(x==136||x==158)&&z==-6){
+            else if(layout.torch(x,z)||MazeLayout.camp(x,z)&&((x==144||x==154)&&z%8==0||(z==144||z==154)&&x%8==0)){
                 if(arena.getBlockAt(x,Y+1,z).getType()==Material.AIR)set(x,Y+1,z,Material.TORCH);
             }
         }
-        if(first)c.getPersistentDataContainer().set(chunkKey,PersistentDataType.BYTE,(byte)1);
+        if(first)c.getPersistentDataContainer().set(chunkKey,PersistentDataType.LONG,round);
         for(Entity e:c.getEntities())if(e instanceof Wolf w&&w.getScoreboardTags().contains(TAG)&&!beasts.contains(w))w.remove();
     }
     @EventHandler public void chunk(ChunkLoadEvent e){if(in(e.getWorld()))init(e.getChunk());}
+    private void newRound(){
+        window.close();rewards.clear();solved=false;removeBeasts();
+        for(Player p:arena.getPlayers()){
+            p.closeInventory();stripKey(p);moveTo(p,start());adventure(p);
+        }
+        long previous=seed;
+        do{seed=random.nextLong();}while(seed==previous);
+        round=seed;layout=new MazeLayout(seed);generator.layout(layout);
+        getConfig().set("v3.seed",seed);saveConfig();
+        for(Player p:arena.getPlayers())p.getPersistentDataContainer().set(playerRound,PersistentDataType.LONG,round);
+        queueLoadedMaze();
+        title(ChatColor.GOLD+"A NEW MAZE",ChatColor.GREEN+"Find a new key. Bring everyone home.");
+    }
     private ItemStack keyItem(){
         ItemStack key=new ItemStack(Material.TRIPWIRE_HOOK);ItemMeta meta=key.getItemMeta();
         meta.setDisplayName(ChatColor.GOLD+"Glade Key");
-        meta.setLore(List.of(ChatColor.GRAY+"Follow gold blocks; right-click an iron Glade exit."));
+        meta.setLore(List.of(ChatColor.GRAY+"Right-click a glowing iron Glade exit before nightfall."));
         meta.getPersistentDataContainer().set(itemKey,PersistentDataType.BYTE,(byte)1);
+        meta.getPersistentDataContainer().set(roundKey,PersistentDataType.LONG,round);
         key.setItemMeta(meta);return key;
     }
-    private boolean isKey(ItemStack item){return item!=null&&item.hasItemMeta()&&item.getItemMeta().getPersistentDataContainer().has(itemKey,PersistentDataType.BYTE);}
+    private boolean taggedKey(ItemStack item){return item!=null&&item.hasItemMeta()&&item.getItemMeta().getPersistentDataContainer().has(itemKey,PersistentDataType.BYTE);}
+    private boolean isKey(ItemStack item){return taggedKey(item)&&Objects.equals(item.getItemMeta().getPersistentDataContainer().get(roundKey,PersistentDataType.LONG),round); }
     // Keep the old PDC key identifier so existing saved keys still work.
     private void renameKeys(Inventory inv){
         for(int slot=0;slot<inv.getSize();slot++){
             ItemStack item=inv.getItem(slot);
+            if(taggedKey(item)&&!isKey(item)){inv.setItem(slot,null);continue;}
             if(isKey(item)&&!Objects.equals(item.getItemMeta().getDisplayName(),ChatColor.GOLD+"Glade Key")){
                 ItemMeta meta=item.getItemMeta();meta.setDisplayName(ChatColor.GOLD+"Glade Key");
-                meta.setLore(List.of(ChatColor.GRAY+"Follow gold blocks; right-click an iron Glade exit."));
+                meta.setLore(List.of(ChatColor.GRAY+"Right-click a glowing iron Glade exit before nightfall."));
                 item.setItemMeta(meta);inv.setItem(slot,item);
             }
         }
@@ -211,7 +253,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         if(arena.getBlockAt(pos.x(),Y+1,pos.z()).getState() instanceof Chest chest){
             if(pos.equals(layout.key())){
                 chest.setCustomName(ChatColor.GOLD+"The Glade Key");chest.update();
-                if(arena.getPlayers().stream().noneMatch(this::holdsKey))chest.getBlockInventory().setItem(13,keyItem());
+                if(!solved&&arena.getPlayers().stream().noneMatch(this::holdsKey))chest.getBlockInventory().setItem(13,keyItem());
             }else{
                 chest.setCustomName(MazeLayout.camp(pos.x(),pos.z())?"Village supplies":"Lost supplies");chest.update();
                 fill(chest,pos);
@@ -245,8 +287,8 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         }
     }
     private void stripKey(Player p){
-        for(int i=0;i<p.getInventory().getSize();i++)if(isKey(p.getInventory().getItem(i)))p.getInventory().setItem(i,null);
-        if(isKey(p.getItemOnCursor()))p.setItemOnCursor(null);
+        for(int i=0;i<p.getInventory().getSize();i++)if(taggedKey(p.getInventory().getItem(i)))p.getInventory().setItem(i,null);
+        if(taggedKey(p.getItemOnCursor()))p.setItemOnCursor(null);
     }
     private boolean holdsKey(Player p){
         if(isKey(p.getItemOnCursor()))return true;
@@ -254,7 +296,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         return false;
     }
     private void recoverKey(){
-        if(arena.getPlayers().stream().anyMatch(this::holdsKey))return;
+        if(solved||rebuilding||arena.getPlayers().stream().anyMatch(this::holdsKey))return;
         MazeLayout.Pos k=layout.key();
         if(arena.isChunkLoaded(k.x()>>4,k.z()>>4)&&arena.getBlockAt(k.x(),Y+1,k.z()).getState() instanceof Chest chest
             &&chest.getBlockInventory().isEmpty())chest.getBlockInventory().setItem(13,keyItem());
@@ -280,9 +322,10 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     private List<Player> exposed(){return arena.getPlayers().stream().filter(p->!p.isDead()&&!camp(p.getLocation())).toList();}
     private void second(){
         if(!ready)return;
-        List<Player> players=arena.getPlayers();if(players.isEmpty()){removeBeasts();if(window.close())updateGates();return;}
+        List<Player> players=arena.getPlayers();if(players.isEmpty()){removeBeasts();if(window.close()){rewards.clear();updateGates();}return;}
+        if(rebuilding){for(Player p:players)objective(p);return;}
         PhaseClock.Event event=clock.second(true);seconds++;
-        if(window.tick(clock.night())){updateGates();announce("The Glade exit has closed.");}
+        if(window.tick(clock.night())){finishEscape();updateGates();}
         if(event==PhaseClock.Event.WARNING){
             title(ChatColor.DARK_RED+""+ChatColor.BOLD+"30 SECONDS",ChatColor.GOLD+(anyOpen()?"Escape to the Glade!":"Find the key and escape!"));
             for(Player p:players)p.playSound(p.getLocation(),Sound.ENTITY_ENDER_DRAGON_GROWL,0.55f,0.65f);
@@ -297,10 +340,10 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
             announce("Night has fallen. Fight or survive until dawn.");
         }
         if(event==PhaseClock.Event.DAWN){
-            removeBeasts();updateGates();refillLoaded();
+            removeBeasts();
             title(ChatColor.GOLD+"DAWN",ChatColor.GREEN+("Find the key before nightfall!"));
             for(Player p:exposed())if(survivors.contains(p.getUniqueId()))p.sendMessage(ChatColor.GREEN+"You survived the night!");
-            survivors.clear();
+            survivors.clear();newRound();return;
         }
         arena.setTime(clock.night()?13000L+(PhaseClock.NIGHT-clock.remaining())*40L:(PhaseClock.DAY-clock.remaining())*42L);
         if(clock.night()&&seconds%2==0)hunt();
@@ -310,6 +353,42 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         }
         for(Player p:players)objective(p);
         updateBars(players);
+    }
+    private void finishEscape(){
+        Set<UUID> safe=new HashSet<>();
+        for(Player p:arena.getPlayers())if(!p.isDead()&&camp(p.getLocation()))safe.add(p.getUniqueId());
+        RoundRewards.Result result=rewards.finish(safe);
+        announce("The exit has closed. "+result.escaped().size()+"/"+result.total()+" escaped together.");
+        if(result.escaped().isEmpty())return;
+        solved=true; // one reward event per day; the next seed/key arrive at dawn
+        for(Player p:arena.getPlayers())stripKey(p);
+        MazeLayout.Pos k=layout.key();
+        if(arena.isChunkLoaded(k.x()>>4,k.z()>>4)&&arena.getBlockAt(k.x(),Y+1,k.z()).getState() instanceof Chest chest)chest.getBlockInventory().clear();
+        title(ChatColor.GOLD+"TEAMWORK REWARD",ChatColor.GREEN+result.escaped().size()+"/"+result.total()+" escaped • "+result.tier().label);
+        for(UUID id:result.escaped()){
+            Player p=Bukkit.getPlayer(id);if(p==null||!in(p))continue;
+            List<ItemStack> items=new ArrayList<>();
+            switch(result.tier()){
+                case BRONZE -> {items.add(new ItemStack(Material.BREAD,4));items.add(new ItemStack(Material.COAL,4));}
+                case IRON -> {items.add(new ItemStack(Material.BREAD,6));items.add(new ItemStack(Material.IRON_INGOT,3));}
+                case GOLD -> {items.add(new ItemStack(Material.IRON_INGOT,6));items.add(new ItemStack(Material.GOLD_INGOT,3));items.add(new ItemStack(Material.COOKED_BEEF,4));}
+                case DIAMOND -> {items.add(new ItemStack(Material.DIAMOND,2));items.add(new ItemStack(Material.IRON_INGOT,6));items.add(new ItemStack(Material.GOLDEN_APPLE));}
+                case UNITED -> {items.add(new ItemStack(Material.DIAMOND,4));items.add(new ItemStack(Material.GOLDEN_APPLE,2));items.add(new ItemStack(Material.DIAMOND_PICKAXE));}
+            }
+            if(result.rescuers().contains(id)){
+                ItemStack bonus=new ItemStack(result.tier().ordinal()>=RoundRewards.Tier.DIAMOND.ordinal()?Material.DIAMOND_SWORD:Material.IRON_SWORD);
+                bonus.addEnchantment(org.bukkit.enchantments.Enchantment.SHARPNESS,2);
+                items.add(0,bonus);
+            }
+            int delivered=0,missed=0;
+            for(ItemStack item:items){
+                int amount=item.getAmount();
+                int left=p.getInventory().addItem(item).values().stream().mapToInt(ItemStack::getAmount).sum();
+                delivered+=amount-left;missed+=left;
+            }
+            p.sendMessage(ChatColor.GREEN+"When we work together, we get good things. "+delivered+" reward items received."
+                +(missed>0?" "+missed+" could not fit in your inventory.":""));
+        }
     }
     private void removeBeasts(){for(Wolf w:beasts)w.remove();beasts.clear();}
     private boolean beast(Entity e){return e instanceof Wolf&&e.getScoreboardTags().contains(TAG);}
@@ -362,7 +441,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     }
     @EventHandler(priority=EventPriority.HIGHEST) public void join(PlayerJoinEvent e){Bukkit.getScheduler().runTask(this,()->enter(e.getPlayer()));}
     @EventHandler public void quit(PlayerQuitEvent e){
-        Player p=e.getPlayer();if(in(p)){stripKey(p);restoreMode(p);}survivors.remove(p.getUniqueId());
+        Player p=e.getPlayer();if(in(p)){stripKey(p);restoreMode(p);}survivors.remove(p.getUniqueId());rewards.interrupt(p.getUniqueId());
         BossBar b=bars.remove(p.getUniqueId());if(b!=null)b.removeAll();
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true)
@@ -375,13 +454,22 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         if(!ready||e instanceof PlayerTeleportEvent||!in(e.getPlayer())||e.getTo()==null)return;
         Location f=e.getFrom(),t=e.getTo();
         if(f.getBlockX()==t.getBlockX()&&f.getBlockY()==t.getBlockY()&&f.getBlockZ()==t.getBlockZ())return;
-        if(!legal(t)||camp(f)!=camp(t)&&!gateOpen(f.getBlockX(),f.getBlockZ())&&!gateOpen(t.getBlockX(),t.getBlockZ()))e.setCancelled(true);
+        if(!legal(t)||rebuilding&&!exterior(t)||camp(f)!=camp(t)&&!gateOpen(f.getBlockX(),f.getBlockZ())&&!gateOpen(t.getBlockX(),t.getBlockZ()))e.setCancelled(true);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void crossed(PlayerMoveEvent e){
+        if(!ready||e instanceof PlayerTeleportEvent||!in(e.getPlayer())||e.getTo()==null)return;
+        Player p=e.getPlayer();Location f=e.getFrom(),t=e.getTo();
+        if(exterior(f)!=exterior(t)){
+            Bukkit.getScheduler().runTask(this,()->{if(p.isOnline()&&in(p))adventure(p);});
+        }
+        if(anyOpen()&&camp(f)!=camp(t))rewards.cross(p.getUniqueId(),camp(t),Bukkit.getCurrentTick());
     }
     @EventHandler(priority=EventPriority.HIGHEST) public void mode(PlayerGameModeChangeEvent e){
-        if(ready&&in(e.getPlayer())&&!transfer.contains(e.getPlayer().getUniqueId())&&e.getNewGameMode()!=GameMode.ADVENTURE)e.setCancelled(true);
+        if(ready&&in(e.getPlayer())&&!transfer.contains(e.getPlayer().getUniqueId())&&e.getNewGameMode()!=(exterior(e.getPlayer().getLocation())?GameMode.SURVIVAL:GameMode.ADVENTURE))e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST) public void death(PlayerDeathEvent e){
-        if(!in(e.getEntity()))return;survivors.remove(e.getEntity().getUniqueId());
+        if(!in(e.getEntity()))return;survivors.remove(e.getEntity().getUniqueId());rewards.interrupt(e.getEntity().getUniqueId());
         e.setKeepInventory(true);e.getDrops().clear();e.setKeepLevel(true);e.setDroppedExp(0);
     }
     @EventHandler(priority=EventPriority.HIGHEST) public void respawn(PlayerRespawnEvent e){
@@ -410,16 +498,19 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
     public void interact(PlayerInteractEvent e){
         Player p=e.getPlayer();if(!in(p))return;
         Block b=e.getClickedBlock();ItemStack item=e.getItem();
+        if(exterior(p.getLocation())){if(taggedKey(item)||b!=null&&!resource(b)&&e.getAction()==Action.RIGHT_CLICK_BLOCK)e.setCancelled(true);return;}
         if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&MazeLayout.gate(b.getX(),b.getZ())&&b.getY()>Y&&b.getY()<=Y+4){
             e.setCancelled(true);if(e.getHand()!=EquipmentSlot.HAND)return;
             if(!isKey(p.getInventory().getItemInMainHand())){p.sendMessage(ChatColor.GOLD+"Locked. Hold the Glade Key and right-click the iron exit.");return;}
+            if(solved||rebuilding){p.sendMessage(ChatColor.GOLD+"A new maze opens at dawn.");return;}
             if(clock.night()){p.sendMessage(ChatColor.RED+"The exits cannot open at night.");return;}
             if(!window.open(MazeLayout.gateAt(b.getX(),b.getZ()),clock.night(),clock.remaining())){
                 p.sendMessage(ChatColor.YELLOW+"An exit is already open for "+window.remaining()+"s.");return;
             }
+            rewards.begin(arena.getPlayers().stream().filter(other->!other.isDead()).map(Player::getUniqueId).toList());
             updateGates();
             title(ChatColor.GOLD+"GLADE EXIT OPEN",ChatColor.GREEN+"Escape now! "+window.remaining()+" seconds remaining.");
-            announce("The "+window.active().name().toLowerCase(Locale.ROOT)+" exit is open for "+window.remaining()+" seconds. Follow the key holder!");
+            announce("The "+window.active().name().toLowerCase(Locale.ROOT)+" exit is open for "+window.remaining()+" seconds. Bring as many teammates as possible!");
             return;
         }
         if(e.getAction()==Action.RIGHT_CLICK_BLOCK&&b!=null&&b.getType()==Material.CHEST)return;
@@ -431,22 +522,28 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void click(InventoryClickEvent e){
-        if(!(e.getWhoClicked() instanceof Player p)||!in(p)||!(e.getView().getTopInventory().getHolder() instanceof Chest))return;
+        if(!(e.getWhoClicked() instanceof Player p)||!in(p))return;
+        if(taggedKey(e.getCursor())&&e.getRawSlot()<e.getView().getTopInventory().getSize()||taggedKey(e.getCurrentItem())&&e.isShiftClick()&&e.getClickedInventory()==p.getInventory()){e.setCancelled(true);return;}
+        if(e.getHotbarButton()>=0&&taggedKey(p.getInventory().getItem(e.getHotbarButton()))||e.getClick()==ClickType.SWAP_OFFHAND&&taggedKey(p.getInventory().getItemInOffHand())){e.setCancelled(true);return;}
+        if(exterior(p.getLocation())||!(e.getView().getTopInventory().getHolder() instanceof Chest))return;
         boolean top=e.getRawSlot()>=0&&e.getRawSlot()<e.getView().getTopInventory().getSize();
         if(top&&(e.getCursor()!=null&&!e.getCursor().getType().isAir()||e.getClick()==ClickType.NUMBER_KEY||e.getClick()==ClickType.SWAP_OFFHAND||e.getClick()==ClickType.DROP||e.getClick()==ClickType.CONTROL_DROP)
             ||!top&&e.isShiftClick()||e.getClick()==ClickType.DOUBLE_CLICK)e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void drag(InventoryDragEvent e){
-        if(e.getWhoClicked() instanceof Player p&&in(p)&&e.getView().getTopInventory().getHolder() instanceof Chest&&
+        if(e.getWhoClicked() instanceof Player p&&in(p)&&(taggedKey(e.getOldCursor())||!exterior(p.getLocation())&&e.getView().getTopInventory().getHolder() instanceof Chest)&&
             e.getRawSlots().stream().anyMatch(i->i<e.getView().getTopInventory().getSize()))e.setCancelled(true);
     }
-    @EventHandler(priority=EventPriority.HIGHEST) public void drop(PlayerDropItemEvent e){if(in(e.getPlayer())&&isKey(e.getItemDrop().getItemStack()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST) public void blockBreak(BlockBreakEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST) public void blockDamage(BlockDamageEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST) public void place(BlockPlaceEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST) public void bucketFill(PlayerBucketFillEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST) public void bucketEmpty(PlayerBucketEmptyEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
-    @EventHandler(priority=EventPriority.HIGHEST) public void entityInteract(PlayerInteractEntityEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void drop(PlayerDropItemEvent e){if(in(e.getPlayer())&&taggedKey(e.getItemDrop().getItemStack()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void blockBreak(BlockBreakEvent e){if(in(e.getBlock().getWorld())&&!resource(e.getBlock()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void blockDamage(BlockDamageEvent e){if(in(e.getBlock().getWorld())&&!resource(e.getBlock()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void place(BlockPlaceEvent e){if(in(e.getBlock().getWorld())&&!resource(e.getBlock()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void bucketFill(PlayerBucketFillEvent e){if(in(e.getPlayer())&&!resource(e.getBlockClicked()))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void bucketEmpty(PlayerBucketEmptyEvent e){if(in(e.getPlayer())&&(!resource(e.getBlockClicked())||!resource(e.getBlockClicked().getRelative(e.getBlockFace()))))e.setCancelled(true);}
+    @EventHandler public void flow(BlockFromToEvent e){if(in(e.getBlock().getWorld())&&resource(e.getBlock())&&!resource(e.getToBlock()))e.setCancelled(true);}
+    @EventHandler public void sleep(PlayerBedEnterEvent e){if(in(e.getPlayer()))e.setCancelled(true);}
+    @EventHandler public void multi(BlockMultiPlaceEvent e){if(in(e.getPlayer())&&e.getReplacedBlockStates().stream().anyMatch(state->!resource(state.getBlock())))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST) public void entityInteract(PlayerInteractEntityEvent e){if(in(e.getPlayer())&&!exterior(e.getPlayer().getLocation()))e.setCancelled(true);}
     @EventHandler(priority=EventPriority.HIGHEST) public void explosion(EntityExplodeEvent e){if(in(e.getLocation().getWorld()))e.setCancelled(true);}
     @EventHandler(priority=EventPriority.HIGHEST) public void blockExplosion(BlockExplodeEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}
     @EventHandler(priority=EventPriority.HIGHEST) public void piston(BlockPistonExtendEvent e){if(in(e.getBlock().getWorld()))e.setCancelled(true);}

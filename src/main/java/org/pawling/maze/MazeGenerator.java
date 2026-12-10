@@ -8,34 +8,81 @@ import java.util.Random;
 /** Pure chunk generation; no world access, entities or synchronous bulk edits. */
 public final class MazeGenerator extends ChunkGenerator {
     public static final int Y=70;
-    private final MazeLayout layout;
+    private volatile MazeLayout layout;
+    public void layout(MazeLayout next){layout=next;}
     public MazeGenerator(MazeLayout layout){this.layout=layout;}
     @Override public void generateNoise(WorldInfo world,Random random,int cx,int cz,ChunkData data){
+        MazeLayout snapshot=layout;
         for(int lx=0;lx<16;lx++)for(int lz=0;lz<16;lz++){
             int x=cx*16+lx,z=cz*16+lz;
-            if(MazeLayout.apron(x,z)){
-                data.setBlock(lx,Y,lz,Material.STONE_BRICKS);
-                if(x==132||x==162||z==-12)for(int y=Y+1;y<=Y+5;y++)data.setBlock(lx,y,lz,Material.STONE_BRICKS);
-                continue;
-            }
-            if(x<0||z<0||x>=MazeLayout.SIZE||z>=MazeLayout.SIZE)continue;
-            if(MazeLayout.camp(x,z)){
-                data.setBlock(lx,Y,lz,villageFloor(x,z));
-                for(int y=Y+1;y<=Y+6;y++){
-                    Material m=villageBlock(x,z,y-Y);
-                    if(m!=Material.AIR)data.setBlock(lx,y,lz,m);
+            if(MazeLayout.exterior(x,z)){
+                for(int y=Y-7;y<=Y+8;y++){
+                    Material material=exteriorBlock(x,y,z);
+                    if(material!=Material.AIR)data.setBlock(lx,y,lz,material);
                 }
-                continue;
-            }
-            int h=layout.height(x,z);
-            data.setBlock(lx,Y,lz,layout.trail(x,z)||MazeLayout.gate(x,z)||MazeLayout.marker(x,z)&&h>0||layout.key().equals(new MazeLayout.Pos(x,z))?Material.GOLD_BLOCK:Material.STONE_BRICKS);
-            Material stone=(x*31+z*17)%11==0?Material.MOSSY_STONE_BRICKS:Material.STONE_BRICKS;
-            if(h==0||MazeLayout.gate(x,z)){
-                for(int y=Y+1;y<=Y+5;y++)data.setBlock(lx,y,lz,MazeLayout.gate(x,z)?(y==Y+5?Material.GLOWSTONE:Material.IRON_BLOCK):stone);
-            }else if(z!=0){
-                for(int y=Y+h+1;y<=Y+5;y++)data.setBlock(lx,y,lz,layout.chest(x,z)?Material.GLASS:stone);
+            }else if(x>=0&&z>=0&&x<MazeLayout.SIZE&&z<MazeLayout.SIZE){
+                for(int y=Y;y<=Y+6;y++){
+                    Material material=mazeBlock(snapshot,x,y,z);
+                    if(material!=Material.AIR)data.setBlock(lx,y,lz,material);
+                }
             }
         }
+    }
+    public Material mazeBlock(MazeLayout map,int x,int y,int z){
+        if(MazeLayout.camp(x,z))return y==Y?villageFloor(x,z):villageBlock(x,z,y-Y);
+        int h=map.height(x,z);
+        if(y==Y)return MazeLayout.gate(x,z)?Material.GOLD_BLOCK:Material.STONE_BRICKS;
+        if(y>Y+5)return Material.AIR;
+        if(MazeLayout.gate(x,z))return y==Y+5?Material.GLOWSTONE:Material.IRON_BLOCK;
+        Material stone=(x*31+z*17)%11==0?Material.MOSSY_STONE_BRICKS:Material.STONE_BRICKS;
+        if(h==0)return stone;
+        if(z!=0&&y>Y+h)return map.chest(x,z)?Material.GLASS:stone;
+        return Material.AIR;
+    }
+    private Material exteriorBlock(int x,int y,int z){
+        boolean rim=x==80||x==219||z==-100;
+        if(y==Y-7)return Material.BEDROCK;
+        if(rim&&y<=Y+5)return Material.BEDROCK;
+        if(z>=-2&&y>=Y+1&&y<=Y+4&&!(x>=146&&x<=148))return Material.STONE_BRICKS;
+        if(y<Y){
+            if(y==Y-1)return Material.DIRT;
+            long n=Math.floorMod((x*73856093L ^ z*19349663L ^ y*83492791L),1000);
+            if(n<3)return Material.DIAMOND_ORE;
+            if(n<5)return Material.EMERALD_ORE;
+            if(n<7)return Material.ANCIENT_DEBRIS;
+            if(n<17)return Material.GOLD_ORE;
+            if(n<32)return Material.LAPIS_ORE;
+            if(n<52)return Material.REDSTONE_ORE;
+            if(n<95)return Material.IRON_ORE;
+            if(n<145)return Material.COAL_ORE;
+            if(n<190)return Material.COPPER_ORE;
+            return Material.STONE;
+        }
+        if(MazeLayout.apron(x,z))return y==Y?Material.STONE_BRICKS:Material.AIR;
+        if(x>=100&&x<=119&&z>=-35&&z<=-24){
+            if(y==Y)return x%4==0?Material.WATER:Material.FARMLAND;
+            if(y==Y+1&&x%4!=0)return Material.WHEAT;
+        }
+        if(x>=175&&x<=184&&z>=-36&&z<=-28&&y==Y)return Material.WATER;
+        if(y==Y){
+            if((x>=141&&x<=153&&z>=-25)||(z>=-20&&z<=-18))return Material.COBBLESTONE;
+            return Material.GRASS_BLOCK;
+        }
+        if(y==Y+1&&z==-20&&(x==138||x==156))return Material.CRAFTING_TABLE;
+        if(y==Y+1&&z==-21&&(x==138||x==156))return Material.FURNACE;
+        if(y==Y+1&&z==-22&&(x==138||x==156))return Material.TORCH;
+        // Surface starter stone and coal, and a renewable grove with room to replant.
+        if(x>=185&&x<=204&&z>=-65&&z<=-50&&y<=Y+3&&Math.floorMod(x*31+z*17+y,4)!=0)
+            return Math.floorMod(x*13+z*7+y,9)==0?Material.COAL_ORE:Material.STONE;
+        if(z<=-43&&z>=-93){
+            int tx=88+Math.floorDiv(x-88+4,9)*9,tz=-88+Math.floorDiv(z+88+4,9)*9;
+            if(tx>=88&&tx<=211&&tz<=-43&&tz>=-93&&!(tx>=181&&tx<=208&&tz>=-69&&tz<=-46)){
+                int dx=Math.abs(x-tx),dz=Math.abs(z-tz),h=y-Y;
+                if(dx==0&&dz==0&&h<=4)return Material.OAK_LOG;
+                if(dx<=2&&dz<=2&&h>=3&&h<=5&&(dx+dz<4||h==4))return Material.OAK_LEAVES;
+            }
+        }
+        return Material.AIR;
     }
     private Material villageFloor(int x,int z){
         if(x>=130&&x<=141&&z>=155&&z<=169)return (x%3==0)?Material.WATER:Material.FARMLAND;
