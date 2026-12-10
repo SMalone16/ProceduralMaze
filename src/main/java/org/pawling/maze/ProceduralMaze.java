@@ -364,7 +364,7 @@ public final class ProceduralMaze extends JavaPlugin implements Listener {
         for(Player p:arena.getPlayers())stripKey(p);
         MazeLayout.Pos k=layout.key();
         if(arena.isChunkLoaded(k.x()>>4,k.z()>>4)&&arena.getBlockAt(k.x(),Y+1,k.z()).getState() instanceof Chest chest)chest.getBlockInventory().clear();
-        title(ChatColor.GOLD+"TEAMWORK REWARD",ChatColor.GREEN+result.escaped().size()+"/"+result.total()+" escaped • "+result.tier().label);
+        title(ChatColor.GOLD+"TEAMWORK REWARD",ChatColor.GREEN.toString()+result.escaped().size()+"/"+result.total()+" escaped • "+result.tier().label);
         for(UUID id:result.escaped()){
             Player p=Bukkit.getPlayer(id);if(p==null||!in(p))continue;
             List<ItemStack> items=new ArrayList<>();
